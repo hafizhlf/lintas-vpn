@@ -914,6 +914,10 @@ class LintasVpnService : VpnService() {
         statsJob = scope.launch {
             var ticks = 0
             var handshakeDone = !watchHandshake
+            // MASQUE completes QUIC/TLS first and only then exchanges the
+            // CONNECT-IP request, so it needs more than one round trip. The
+            // WireGuard watchdog stays short to fail fast on a blocked UDP port.
+            val handshakeTimeoutTicks = TransportHandshake.timeoutTicks(transport)
             if (handshakeDone) {
                 VpnController.connected(transport)
                 disarmConnectWatchdog()
@@ -947,8 +951,9 @@ class LintasVpnService : VpnService() {
                 if (stats != null && stats.size >= 2) {
                     val netRx = stats.getOrElse(2) { 0L }
                     val rxBytes = stats.getOrElse(4) { 0L }
+                    val established = TransportHandshake.established(stats)
                     VpnController.updateStats(stats[0], stats[1], rxBytes, netRx)
-                    if (watchHandshake && !handshakeDone && netRx > 0L) {
+                    if (watchHandshake && !handshakeDone && established) {
                         handshakeDone = true
                         sessionEstablished = true
                         holdingActive = false
@@ -965,7 +970,7 @@ class LintasVpnService : VpnService() {
                         disarmConnectWatchdog()
                         updateNotification(getString(R.string.vpn_notification_text))
                     }
-                    if (watchHandshake && !handshakeDone && ticks >= HANDSHAKE_TIMEOUT_TICKS) {
+                    if (watchHandshake && !handshakeDone && ticks >= handshakeTimeoutTicks) {
                         val attempt = if (transport == TunnelTransport.WIREGUARD) {
                             " attempt=${wireGuardAttemptIndex + 1}/${wireGuardAttempts.size}"
                         } else {
@@ -1287,7 +1292,6 @@ class LintasVpnService : VpnService() {
         private const val CHANNEL_ID = "lintas_vpn"
         private const val NOTIFICATION_ID = 1
         private const val RECONNECT_DEBOUNCE_MS = 1200L
-        private const val HANDSHAKE_TIMEOUT_TICKS = 5
         private const val HANDSHAKE_RETRY_DELAY_MS = 300L
         private const val MAX_WIREGUARD_ATTEMPTS = 7
         private const val MAX_MASQUE_ATTEMPTS = 3

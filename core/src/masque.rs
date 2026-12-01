@@ -195,6 +195,12 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     }
     flow_prefix.push(0);
 
+    // The QUIC handshake alone does not mean the tunnel carries traffic: the
+    // CONNECT-IP request must be accepted first. Report that as the moment the
+    // transport is usable so the service does not show a connected tunnel that
+    // never received its IP flow.
+    stats.established.store(true, Ordering::Relaxed);
+
     let mut last_rx = Instant::now();
     let mut last_keepalive = Instant::now();
 

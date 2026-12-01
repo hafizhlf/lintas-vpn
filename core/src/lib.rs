@@ -2,7 +2,10 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
+use anyhow::{anyhow, bail, Result};
+use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use jni::objects::{JByteArray, JClass, JString};
@@ -11,12 +14,73 @@ use jni::JNIEnv;
 
 mod masque;
 
+/// How long a handshake restarted after session expiry gets a reply before
+/// the path is treated as dead and handed back to the service to reconnect.
+const WIREGUARD_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// WireGuard message types that prove a peer holds the current session keys.
+/// A handshake initiation (1) or cookie reply (3) arrives without one.
+const WIREGUARD_HANDSHAKE_RESPONSE: u8 = 2;
+const WIREGUARD_DATA: u8 = 4;
+
+/// Tracks the window a restarted handshake has to succeed.
+///
+/// boringtun reports `ConnectionExpired` once a session is older than
+/// `REJECT_AFTER_TIME * 3`, then refuses to make progress: every later timer
+/// tick returns the same error and its own retry logic is bypassed. The first
+/// report restarts the handshake, which puts boringtun back in charge of
+/// retransmissions, and the deadline here decides when the path is really dead.
+struct RecoveryDeadline {
+    deadline: Option<Instant>,
+}
+
+impl RecoveryDeadline {
+    fn new() -> Self {
+        Self { deadline: None }
+    }
+
+    /// Starts the window on the first expiry. Returns true only then; once the
+    /// handshake restarts, boringtun retransmits it on its own schedule.
+    fn arm(&mut self, now: Instant) -> bool {
+        if self.deadline.is_some() {
+            return false;
+        }
+        self.deadline = Some(now + WIREGUARD_RECOVERY_TIMEOUT);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        matches!(self.deadline, Some(deadline) if now >= deadline)
+    }
+}
+
 pub(crate) struct Stats {
     pub(crate) packets: AtomicU64,
     pub(crate) bytes: AtomicU64,
     pub(crate) rx_bytes: AtomicU64,
     pub(crate) net_rx_packets: AtomicU64,
     pub(crate) net_tx_packets: AtomicU64,
+    /// Set once the transport itself is up: a first authenticated WireGuard
+    /// packet, or an accepted MASQUE CONNECT-IP request. Receiving any UDP
+    /// packet is not enough, since that includes handshake replies.
+    pub(crate) established: AtomicBool,
+}
+
+impl Stats {
+    fn new() -> Self {
+        Self {
+            packets: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            net_rx_packets: AtomicU64::new(0),
+            net_tx_packets: AtomicU64::new(0),
+            established: AtomicBool::new(false),
+        }
+    }
 }
 
 struct Handle {
@@ -71,7 +135,7 @@ fn wireguard_loop(
     peer: SocketAddr,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
-) {
+) -> Result<()> {
     let mut tun_buf = vec![0u8; 65_536];
     let mut udp_buf = vec![0u8; 65_536];
     let mut out = vec![0u8; 65_536 + 64];
@@ -89,6 +153,11 @@ fn wireguard_loop(
         },
     ];
 
+    // Set when boringtun reports the session as expired. The tunnel is no
+    // longer usable, so a fresh handshake is started and the path is given
+    // WIREGUARD_RECOVERY_TIMEOUT to answer before the service reconnects.
+    let mut recovery = RecoveryDeadline::new();
+
     while !stop.load(Ordering::Relaxed) {
         let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 250) };
 
@@ -97,15 +166,15 @@ fn wireguard_loop(
             if errno.raw_os_error() == Some(libc::EINTR) {
                 continue;
             }
-            break;
+            bail!("poll failed: {errno}");
         }
 
         if ready > 0 {
             if poll_fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                break;
+                bail!("tun device closed");
             }
             if poll_fds[1].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                break;
+                bail!("udp socket closed");
             }
 
             if poll_fds[0].revents & libc::POLLIN != 0 {
@@ -149,23 +218,51 @@ fn wireguard_loop(
                     stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                     strip_client_id(&mut udp_buf[..read as usize]);
 
+                    // Only a handshake response or a data packet proves the
+                    // peer holds the session keys. A handshake initiation or
+                    // cookie reply can also arrive here without a live session.
+                    let authenticated_datagram =
+                        matches!(udp_buf[0], WIREGUARD_HANDSHAKE_RESPONSE | WIREGUARD_DATA);
+                    let mut first_result = true;
                     let mut datagram: &[u8] = &udp_buf[..read as usize];
                     loop {
                         match tunn.decapsulate(None, datagram, &mut out) {
-                            TunnResult::Done => break,
+                            TunnResult::Done => {
+                                // A data-typed datagram with an empty payload is
+                                // an authenticated keepalive. A Done after a
+                                // queued flush carries no such proof.
+                                if first_result && authenticated_datagram {
+                                    stats.established.store(true, Ordering::Relaxed);
+                                    recovery.clear();
+                                }
+                                break;
+                            }
                             TunnResult::Err(_) => break,
                             TunnResult::WriteToNetwork(packet) => {
+                                if first_result && authenticated_datagram {
+                                    stats.established.store(true, Ordering::Relaxed);
+                                    recovery.clear();
+                                }
                                 inject_client_id(packet, reserved);
                                 udp_send(udp_fd, packet, peer, &stats);
                                 datagram = &[];
+                                first_result = false;
                             }
                             TunnResult::WriteToTunnelV4(packet, _) => {
+                                // The datagram was decrypted, so the session is
+                                // live no matter what type carried it.
+                                stats.established.store(true, Ordering::Relaxed);
+                                recovery.clear();
                                 tun_write(tun_fd, packet, &stats);
                                 datagram = &[];
+                                first_result = false;
                             }
                             TunnResult::WriteToTunnelV6(packet, _) => {
+                                stats.established.store(true, Ordering::Relaxed);
+                                recovery.clear();
                                 tun_write(tun_fd, packet, &stats);
                                 datagram = &[];
+                                first_result = false;
                             }
                         }
                     }
@@ -184,9 +281,41 @@ fn wireguard_loop(
             TunnResult::WriteToTunnelV6(packet, _) => {
                 tun_write(tun_fd, packet, &stats);
             }
-            _ => {}
+            TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                // boringtun zeroes every session once REJECT_AFTER_TIME * 3
+                // has passed without a handshake and then refuses to make
+                // progress. Restart one, which puts boringtun back in charge of
+                // retransmissions, and let the deadline below decide whether the
+                // path is actually dead instead of silently staying up.
+                if recovery.arm(Instant::now()) {
+                    logcat("wireguard: session expired; restarting handshake");
+                    match tunn.format_handshake_initiation(&mut out, true) {
+                        TunnResult::WriteToNetwork(packet) => {
+                            inject_client_id(packet, reserved);
+                            udp_send(udp_fd, packet, peer, &stats);
+                        }
+                        TunnResult::Err(error) => {
+                            return Err(anyhow!("wireguard handshake restart failed: {error:?}"));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            TunnResult::Err(error) => {
+                logcat(&format!("wireguard: timer error {error:?}"));
+            }
+            TunnResult::Done => {}
+        }
+
+        if recovery.expired(Instant::now()) {
+            bail!(
+                "WireGuard session expired and the handshake got no reply for {}s",
+                WIREGUARD_RECOVERY_TIMEOUT.as_secs()
+            );
         }
     }
+
+    Ok(())
 }
 
 fn udp_send(fd: i32, packet: &[u8], peer: SocketAddr, stats: &Stats) {
@@ -315,13 +444,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_start(
     }
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(Stats {
-        packets: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        rx_bytes: AtomicU64::new(0),
-        net_rx_packets: AtomicU64::new(0),
-        net_tx_packets: AtomicU64::new(0),
-    });
+    let stats = Arc::new(Stats::new());
 
     let alive = Arc::new(AtomicBool::new(true));
     let thread_stop = stop.clone();
@@ -399,22 +522,18 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
     );
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(Stats {
-        packets: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        rx_bytes: AtomicU64::new(0),
-        net_rx_packets: AtomicU64::new(0),
-        net_tx_packets: AtomicU64::new(0),
-    });
+    let stats = Arc::new(Stats::new());
 
     let alive = Arc::new(AtomicBool::new(true));
+    let last_error = Arc::new(Mutex::new(None));
     let thread_stop = stop.clone();
     let thread_stats = stats.clone();
     let thread_alive = alive.clone();
+    let thread_error = last_error.clone();
     let spawned = thread::Builder::new()
         .name("lintas-wireguard".to_string())
         .spawn(move || {
-            wireguard_loop(
+            if let Err(error) = wireguard_loop(
                 tun_fd,
                 udp_fd,
                 tunn,
@@ -422,7 +541,13 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
                 peer,
                 thread_stop,
                 thread_stats,
-            );
+            ) {
+                let message = format!("{error:?}");
+                logcat(&format!("wireguard: {message}"));
+                if let Ok(mut slot) = thread_error.lock() {
+                    *slot = Some(message);
+                }
+            }
             thread_alive.store(false, Ordering::Relaxed);
         });
 
@@ -431,7 +556,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
             stop,
             stats,
             alive,
-            last_error: Arc::new(Mutex::new(None)),
+            last_error,
             thread: Some(thread),
         })) as jlong,
         Err(_) => 0,
@@ -498,13 +623,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
     };
 
     let stop = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(Stats {
-        packets: AtomicU64::new(0),
-        bytes: AtomicU64::new(0),
-        rx_bytes: AtomicU64::new(0),
-        net_rx_packets: AtomicU64::new(0),
-        net_tx_packets: AtomicU64::new(0),
-    });
+    let stats = Arc::new(Stats::new());
 
     let alive = Arc::new(AtomicBool::new(true));
     let last_error = Arc::new(Mutex::new(None));
@@ -601,8 +720,8 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
     _class: JClass,
     handle: jlong,
 ) -> jlongArray {
-    let (packets, tx_bytes, rx_bytes, net_rx, net_tx) = if handle == 0 {
-        (0, 0, 0, 0, 0)
+    let (packets, tx_bytes, rx_bytes, net_rx, net_tx, established) = if handle == 0 {
+        (0, 0, 0, 0, 0, false)
     } else {
         let state = unsafe { &*(handle as *const Handle) };
         (
@@ -611,10 +730,11 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
             state.stats.rx_bytes.load(Ordering::Relaxed),
             state.stats.net_rx_packets.load(Ordering::Relaxed),
             state.stats.net_tx_packets.load(Ordering::Relaxed),
+            state.stats.established.load(Ordering::Relaxed),
         )
     };
 
-    match env.new_long_array(5) {
+    match env.new_long_array(6) {
         Ok(array) => {
             let values = [
                 packets as jlong,
@@ -622,6 +742,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 net_rx as jlong,
                 net_tx as jlong,
                 rx_bytes as jlong,
+                established as jlong,
             ];
             if env.set_long_array_region(&array, 0, &values).is_err() {
                 return std::ptr::null_mut();
@@ -635,6 +756,33 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_window_arms_once_and_expires() {
+        let start = Instant::now();
+        let mut recovery = RecoveryDeadline::new();
+
+        assert!(!recovery.expired(start));
+        assert!(recovery.arm(start), "first expiry starts the window");
+        assert!(
+            !recovery.arm(start + Duration::from_secs(1)),
+            "repeated expiries must not restart the handshake"
+        );
+        assert!(!recovery.expired(start + WIREGUARD_RECOVERY_TIMEOUT / 2));
+        assert!(recovery.expired(start + WIREGUARD_RECOVERY_TIMEOUT));
+    }
+
+    #[test]
+    fn a_reply_closes_the_recovery_window() {
+        let start = Instant::now();
+        let mut recovery = RecoveryDeadline::new();
+
+        recovery.arm(start);
+        recovery.clear();
+
+        assert!(!recovery.expired(start + WIREGUARD_RECOVERY_TIMEOUT * 2));
+        assert!(recovery.arm(start + WIREGUARD_RECOVERY_TIMEOUT * 2));
+    }
 
     #[test]
     fn wireguard_handshake_and_packet_roundtrip() {

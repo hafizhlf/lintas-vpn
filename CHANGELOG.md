@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.16 - 2026-12-01
+
+- Notice a WireGuard tunnel that has gone dead. boringtun reports
+  `ConnectionExpired` after 9 minutes without a handshake; the loop used to
+  ignore it, so the app kept showing **Terlindungi** on a tunnel that carried
+  nothing until the network changed. The expired session now restarts a
+  handshake, and if the peer does not answer within 30 seconds the transport
+  stops so the service reconnects through the normal retry path.
+- Survive a WireGuard poll or socket error instead of stopping silently: the
+  reason now reaches `lastError` and the service log.
+- Report a transport as connected only once it actually carries traffic.
+  MASQUE previously counted any received UDP datagram, including QUIC
+  handshake packets, so the app could show **Terlindungi** before CONNECT-IP
+  was accepted. WireGuard now waits for a handshake response or data packet.
+- Give MASQUE 15 seconds for its handshake instead of 5. QUIC/TLS and then the
+  CONNECT-IP request need more than one round trip, so slow links used to be
+  torn down mid-handshake.
+- Move the handshake timeout and established rules into `TransportHandshake`,
+  with unit tests.
+
 ## 1.0.15 - 2026-12-01
 
 - Reset the foreground notification back to **Tunnel Lintas berjalan** once a
