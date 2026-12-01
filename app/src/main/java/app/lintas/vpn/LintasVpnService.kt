@@ -700,7 +700,6 @@ class LintasVpnService : VpnService() {
             try {
                 val backoff = holdBackoffMs(holdRound)
                 VpnController.holding(
-                    holdRound,
                     suggestMasque = suggestMasque,
                     suggestWireGuard = suggestWireGuard,
                     nextRetryAtMillis = System.currentTimeMillis() + backoff,
@@ -751,7 +750,6 @@ class LintasVpnService : VpnService() {
             DiagnosticLog.log("HOLD", "waiting for usable network")
             updateNotification(getString(R.string.vpn_notification_hold_waiting))
             VpnController.holding(
-                holdRound,
                 suggestMasque = suggestMasque,
                 suggestWireGuard = suggestWireGuard,
                 waitingForNetwork = true,
@@ -765,7 +763,6 @@ class LintasVpnService : VpnService() {
                     DiagnosticLog.log("HOLD", "network lost while holding")
                     updateNotification(getString(R.string.vpn_notification_hold_waiting))
                     VpnController.holding(
-                        holdRound,
                         suggestMasque = suggestMasque,
                         suggestWireGuard = suggestWireGuard,
                         waitingForNetwork = true,
@@ -777,7 +774,6 @@ class LintasVpnService : VpnService() {
                 DiagnosticLog.log("HOLD", "network ready ${snapshotLabel(snapshot)}")
                 updateNotification(holdNotificationText())
                 VpnController.holding(
-                    holdRound,
                     suggestMasque = suggestMasque,
                     suggestWireGuard = suggestWireGuard,
                     nextRetryAtMillis = deadline,
@@ -796,7 +792,7 @@ class LintasVpnService : VpnService() {
     }
 
     private fun holdNotificationText(): String {
-        return getString(R.string.vpn_notification_retrying, holdRound)
+        return getString(R.string.vpn_notification_retrying)
     }
 
     private suspend fun awaitUsableNetwork(maxWaitMs: Long = NETWORK_WAIT_TIMEOUT_MS): UnderlyingNetworkMonitor.Snapshot? {
@@ -921,6 +917,7 @@ class LintasVpnService : VpnService() {
             if (handshakeDone) {
                 VpnController.connected(transport)
                 disarmConnectWatchdog()
+                updateNotification(getString(R.string.vpn_notification_text))
             }
             while (isActive) {
                 val sample = sampleNative() ?: break
@@ -966,6 +963,7 @@ class LintasVpnService : VpnService() {
                         DiagnosticLog.log("TRANSPORT", "handshake complete transport=$transport")
                         VpnController.connected(transport)
                         disarmConnectWatchdog()
+                        updateNotification(getString(R.string.vpn_notification_text))
                     }
                     if (watchHandshake && !handshakeDone && ticks >= HANDSHAKE_TIMEOUT_TICKS) {
                         val attempt = if (transport == TunnelTransport.WIREGUARD) {

@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.15 - 2026-12-01
+
+- Reset the foreground notification back to **Tunnel Lintas berjalan** once a
+  held session reconnects. It used to stay on **Menyambung ulang** even while
+  the app showed **Terlindungi**.
+- Drop the retry counter from the notification and the app. The reconnecting
+  state now just says **Menyambung ulang**, with a countdown only in the app.
+
 ## 1.0.14 - 2026-12-01
 
 - Keep the tunnel up when the network fails instead of dropping the VPN.

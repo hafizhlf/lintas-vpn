@@ -47,7 +47,6 @@ data class TunnelState(
     val suggestWireGuard: Boolean = false,
     val reconnecting: Boolean = false,
     val holding: Boolean = false,
-    val retryRound: Int = 0,
     val waitingForNetwork: Boolean = false,
     val nextRetryAtMillis: Long? = null,
 )
@@ -121,7 +120,6 @@ object VpnController {
                 suggestWireGuard = false,
                 reconnecting = reconnecting,
                 holding = false,
-                retryRound = 0,
                 waitingForNetwork = false,
                 nextRetryAtMillis = null,
             )
@@ -136,7 +134,6 @@ object VpnController {
      * this is not terminal: the service keeps trying until the user stops it.
      */
     internal fun holding(
-        retryRound: Int,
         suggestMasque: Boolean = false,
         suggestWireGuard: Boolean = false,
         waitingForNetwork: Boolean = false,
@@ -150,7 +147,6 @@ object VpnController {
                 suggestWireGuard = suggestWireGuard,
                 reconnecting = true,
                 holding = true,
-                retryRound = retryRound,
                 waitingForNetwork = waitingForNetwork,
                 nextRetryAtMillis = nextRetryAtMillis,
             )
@@ -176,7 +172,6 @@ object VpnController {
                 suggestWireGuard = false,
                 reconnecting = false,
                 holding = false,
-                retryRound = 0,
                 waitingForNetwork = false,
                 nextRetryAtMillis = null,
             )

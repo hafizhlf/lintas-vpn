@@ -57,23 +57,21 @@ class VpnControllerTest {
         assertFalse(VpnController.state.value.reconnecting)
     }
 
-    @Test fun holdingKeepsSessionVisibleAndCountsRounds() {
+    @Test fun holdingKeepsSessionVisible() {
         VpnController.connected(TunnelTransport.WIREGUARD)
-        VpnController.holding(retryRound = 3, suggestMasque = true)
+        VpnController.holding(suggestMasque = true)
 
         val state = VpnController.state.value
         assertTrue(state.status == TunnelStatus.CONNECTING)
         assertTrue(state.holding)
         assertTrue(state.reconnecting)
         assertTrue(state.suggestMasque)
-        assertTrue(state.retryRound == 3)
         assertTrue(state.nextRetryAtMillis == null)
     }
 
     @Test fun holdingCanReportWaitingForNetwork() {
         VpnController.connected(TunnelTransport.MASQUE)
         VpnController.holding(
-            retryRound = 1,
             waitingForNetwork = true,
             nextRetryAtMillis = 1_000L,
         )
@@ -86,19 +84,18 @@ class VpnControllerTest {
 
     @Test fun connectedClearsHoldState() {
         VpnController.connected(TunnelTransport.WIREGUARD)
-        VpnController.holding(retryRound = 4, nextRetryAtMillis = 42L)
+        VpnController.holding(nextRetryAtMillis = 42L)
         VpnController.connected(TunnelTransport.WIREGUARD)
 
         val state = VpnController.state.value
         assertFalse(state.holding)
         assertFalse(state.reconnecting)
-        assertTrue(state.retryRound == 0)
         assertTrue(state.nextRetryAtMillis == null)
     }
 
     @Test fun idleClearsHoldState() {
         VpnController.connected(TunnelTransport.WIREGUARD)
-        VpnController.holding(retryRound = 2)
+        VpnController.holding()
         VpnController.idle()
 
         val state = VpnController.state.value

@@ -662,9 +662,9 @@ private fun HomeScreen(
             val seconds = tunnel.nextRetryAtMillis
                 ?.let { ((it - nowMillis) / 1000L).coerceAtLeast(0L) }
             if (seconds != null && seconds > 0L) {
-                "Jaringan bermasalah. Mencoba lagi dalam ${seconds}s (putaran ${tunnel.retryRound})."
+                "Jaringan bermasalah. Mencoba lagi dalam ${seconds}s."
             } else {
-                "Jaringan bermasalah. Mencoba lagi sekarang (putaran ${tunnel.retryRound})."
+                "Jaringan bermasalah. Mencoba lagi sekarang."
             }
         }
         else -> ""
@@ -1917,7 +1917,7 @@ private fun SessionScreen(
     val note = when {
         holding && tunnel.waitingForNetwork ->
             "Jaringan hilang. Trafik ditahan sampai tersambung lagi."
-        holding -> "Jaringan bermasalah. Menyambung ulang (putaran ${tunnel.retryRound})."
+        holding -> "Jaringan bermasalah. Menyambung ulang."
         reconnecting -> "Jaringan berubah. Menyambung ulang rute."
         connecting -> "Izin sedang divalidasi. Mohon tunggu."
         connected -> "Berangkat ${formatClock(tunnel.startedAtMillis)} · Perangkat ini → Cloudflare."
