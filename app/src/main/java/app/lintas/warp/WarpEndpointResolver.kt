@@ -17,7 +17,18 @@ import java.util.concurrent.TimeoutException
 class WarpEndpointResolver(
     private val timeoutMs: Long = 2_000L,
     private val failureTtlMs: Long = 60_000L,
+    lookup: (String) -> InetAddress? = { host ->
+        runCatching { InetAddress.getAllByName(host) }
+            .getOrNull()
+            ?.firstOrNull { it is Inet4Address }
+    },
 ) {
+    /**
+     * Replaced by the VPN service so lookups use the underlying network instead
+     * of the tunnel's DNS, which is unreachable while reconnecting.
+     */
+    @Volatile var lookup: (String) -> InetAddress? = lookup
+
     private val executor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "lintas-endpoint-resolver").apply { isDaemon = true }
     }
@@ -42,10 +53,7 @@ class WarpEndpointResolver(
 
         val future = runCatching {
             executor.submit(Callable {
-                runCatching {
-                    val addresses = InetAddress.getAllByName(key)
-                    addresses.firstOrNull { it is Inet4Address } ?: addresses.first()
-                }.getOrNull()
+                lookup(key)
             })
         }.getOrNull() ?: return null
         return try {

@@ -36,6 +36,7 @@ import kotlinx.coroutines.launch
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.Inet4Address
 import java.io.File
 
 class LintasVpnService : VpnService() {
@@ -51,6 +52,7 @@ class LintasVpnService : VpnService() {
     private var reconnectJob: Job? = null
     private var cleanupJob: Job? = null
     private var connectWatchdogJob: Job? = null
+    private var holdJob: Job? = null
     private val endpointResolver = WarpEndpointResolver()
     @Volatile private var wireGuardAttempts: List<WarpEndpoint> = emptyList()
     @Volatile private var wireGuardAttemptIndex = 0
@@ -58,6 +60,9 @@ class LintasVpnService : VpnService() {
     @Volatile private var lastConnectedEndpoint: WarpEndpoint? = null
     @Volatile private var latestStartId = 0
     @Volatile private var tunnelRequested = false
+    @Volatile private var sessionEstablished = false
+    @Volatile private var holdingActive = false
+    @Volatile private var holdRound = 0
     @Volatile private var currentProtocol = VpnProtocol.WIREGUARD
     @Volatile private var lastNetworkSnapshot: UnderlyingNetworkMonitor.Snapshot? = null
     @Volatile private var transportTransition = false
@@ -71,9 +76,11 @@ class LintasVpnService : VpnService() {
         DiagnosticLog.log("APP", DiagnosticLog.appHeader(this))
         DiagnosticLog.log("SERVICE", "created")
         createNotificationChannel()
+        // Endpoint DNS must go through the underlying network: while the TUN is
+        // up, the default resolver points at 1.1.1.1 through the dead tunnel.
+        endpointResolver.lookup = ::resolveOnUnderlyingNetwork
         networkMonitor = UnderlyingNetworkMonitor(this) { onUnderlyingNetworksChanged() }
-            .also { it.start() }
-    }
+            .also { it.start() }    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
@@ -82,6 +89,9 @@ class LintasVpnService : VpnService() {
             ACTION_START -> startTunnel(VpnProtocol.WIREGUARD)
             ACTION_START_MASQUE -> startTunnel(VpnProtocol.MASQUE)
             ACTION_STOP -> stopTunnel(startId)
+            ACTION_SWITCH -> switchProtocol(
+                VpnProtocol.fromWire(intent.getStringExtra(EXTRA_PROTOCOL)),
+            )
             ACTION_PROBE -> sendProbe()
             null -> if (!tunnelRequested && tun == null) stopSelf(startId)
         }
@@ -94,6 +104,9 @@ class LintasVpnService : VpnService() {
         cleanupJob = null
         tunnelRequested = true
         initialConnect = true
+        holdingActive = false
+        holdRound = 0
+        sessionEstablished = false
         currentProtocol = protocol
         resetTransportAttempts()
         lastNetworkSnapshot = networkMonitor?.snapshot()
@@ -115,6 +128,77 @@ class LintasVpnService : VpnService() {
                         "connect exception=${error.javaClass.simpleName} message=${error.message}",
                     )
                     failAndStop(error.message ?: "Gagal menyiapkan koneksi")
+                }
+            }
+        }
+    }
+
+    private fun switchProtocol(protocol: VpnProtocol) {
+        if (!tunnelRequested) {
+            startTunnel(protocol)
+            return
+        }
+        DiagnosticLog.log("SESSION", "switch protocol=${protocol.wireValue}")
+        currentProtocol = protocol
+        val wasEstablished = sessionEstablished
+        holdingActive = false
+        holdRound = 0
+        holdJob?.cancel()
+        holdJob = null
+        connectJob?.cancel()
+        connectJob = null
+        resetTransportAttempts()
+        VpnController.connecting(reconnecting = true)
+        armConnectWatchdog()
+        startForegroundNotification()
+        connectJob = scope.launch(Dispatchers.IO) {
+            try {
+                closeTransport()
+                val snapshot = awaitUsableNetwork(
+                    maxWaitMs = if (wasEstablished) NETWORK_WAIT_SHORT_MS else NETWORK_WAIT_TIMEOUT_MS,
+                )
+                if (!tunnelRequested) return@launch
+                if (snapshot == null) {
+                    onRoundExhausted(NO_NETWORK_MESSAGE)
+                    return@launch
+                }
+                lastNetworkSnapshot = snapshot
+                val identity = runCatching { WarpIdentityStore.load(this@LintasVpnService) }
+                    .getOrNull()
+                if (identity == null) {
+                    failAndStop("Daftarkan WARP terlebih dahulu")
+                    return@launch
+                }
+                // The API is pinned to the underlying network, so the TUN can
+                // stay up while WARP re-keys the registration for the new
+                // protocol.
+                val prepared = runCatching {
+                    WarpApiClient.ensureProtocol(identity, protocol)
+                }.getOrElse { error ->
+                    if (tunnelRequested) {
+                        onRoundExhausted(error.message ?: "Gagal menyiapkan ${protocol.label}")
+                    }
+                    return@launch
+                }
+                if (!tunnelRequested) return@launch
+                WarpIdentityStore.save(this@LintasVpnService, prepared)
+                WarpController.refresh(this@LintasVpnService)
+                sessionEstablished = wasEstablished
+                when (protocol) {
+                    VpnProtocol.WIREGUARD -> startWireGuard(prepared)
+                    VpnProtocol.MASQUE -> {
+                        if (prepared.hasMasqueTransport) {
+                            startMasqueTunnel(prepared)
+                        } else {
+                            onRoundExhausted("MASQUE belum siap")
+                        }
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (tunnelRequested) {
+                    onRoundExhausted(error.message ?: "Gagal berganti protokol")
                 }
             }
         }
@@ -208,12 +292,12 @@ class LintasVpnService : VpnService() {
             wireGuardAttemptIndex = 0
         }
         if (wireGuardAttempts.isEmpty()) {
-            failAndStop("Endpoint WARP tidak bisa di-resolve", suggestMasque = true)
+            onRoundExhausted("Endpoint WARP tidak bisa di-resolve", suggestMasque = true)
             return
         }
         val resolved = nextWireGuardEndpoint()
         if (resolved == null) {
-            failAndStop("Endpoint WARP tidak bisa di-resolve", suggestMasque = true)
+            onRoundExhausted("Endpoint WARP tidak bisa di-resolve", suggestMasque = true)
             return
         }
         val (attempt, address) = resolved
@@ -225,7 +309,7 @@ class LintasVpnService : VpnService() {
 
         val socket = openTunnelSocket()
         if (socket == null) {
-            failAndStop("Gagal menyiapkan socket WARP")
+            onRoundExhausted("Gagal menyiapkan socket WARP")
             return
         }
 
@@ -242,7 +326,7 @@ class LintasVpnService : VpnService() {
         }.getOrNull()
         if (udpDescriptor == null) {
             socket.close()
-            failAndStop("Gagal mengambil socket WARP")
+            onRoundExhausted("Gagal mengambil socket WARP")
             return
         }
 
@@ -272,8 +356,8 @@ class LintasVpnService : VpnService() {
         )
 
         if (handle == 0L) {
-            closeResources()
-            failAndStop("Gagal memulai WireGuard")
+            closeTransport()
+            onRoundExhausted("Gagal memulai WireGuard")
             return
         }
         if (!tunnelRequested) {
@@ -307,6 +391,29 @@ class LintasVpnService : VpnService() {
         endpointResolver.clearFailures()
     }
 
+    /**
+     * Resolves endpoint hostnames through the underlying (non-VPN) network.
+     * The default resolver is routed into the TUN while the tunnel is up, so a
+     * reconnect would otherwise never resolve the fallback endpoint.
+     */
+    private fun resolveOnUnderlyingNetwork(host: String): InetAddress? {
+        val network = networkMonitor?.selectedNetwork()
+        WarpApiClient.network = network
+        if (network == null) {
+            DiagnosticLog.log("DNS", "no underlying network for host=$host")
+            return null
+        }
+        return runCatching {
+            network.getAllByName(host)
+                .let { addresses -> addresses.firstOrNull { it is Inet4Address } ?: addresses.first() }
+        }.onFailure { error ->
+            DiagnosticLog.log(
+                "DNS",
+                "underlying resolve failed host=$host error=${error.javaClass.simpleName}",
+            )
+        }.getOrNull()
+    }
+
     private fun transportFailureMessage(protocol: VpnProtocol): String {
         return when (protocol) {
             VpnProtocol.WIREGUARD ->
@@ -328,14 +435,14 @@ class LintasVpnService : VpnService() {
 
         val address = endpointResolver.resolve(identity.masqueEndpointHost)
         if (address == null) {
-            failAndStop("Endpoint MASQUE tidak bisa di-resolve")
+            onRoundExhausted("Endpoint MASQUE tidak bisa di-resolve")
             return
         }
         DiagnosticLog.log("TRANSPORT", "masque endpoint=${address.hostAddress}:${identity.effectiveMasquePort}")
 
         val socket = openTunnelSocket()
         if (socket == null) {
-            failAndStop("Gagal menyiapkan socket MASQUE")
+            onRoundExhausted("Gagal menyiapkan socket MASQUE")
             return
         }
 
@@ -352,7 +459,7 @@ class LintasVpnService : VpnService() {
         }.getOrNull()
         if (udpDescriptor == null) {
             socket.close()
-            failAndStop("Gagal mengambil socket MASQUE")
+            onRoundExhausted("Gagal mengambil socket MASQUE")
             return
         }
 
@@ -388,8 +495,8 @@ class LintasVpnService : VpnService() {
         )
 
         if (handle == 0L) {
-            closeResources()
-            failAndStop("Gagal memulai MASQUE")
+            closeTransport()
+            onRoundExhausted("Gagal memulai MASQUE")
             return
         }
         if (!tunnelRequested) {
@@ -427,6 +534,7 @@ class LintasVpnService : VpnService() {
     private fun onUnderlyingNetworksChanged() {
         if (!tunnelRequested || transportTransition) return
         val snapshot = networkMonitor?.snapshot() ?: return
+        WarpApiClient.network = networkMonitor?.selectedNetwork()
         if (initialConnect) {
             lastNetworkSnapshot = snapshot
             return
@@ -451,6 +559,9 @@ class LintasVpnService : VpnService() {
         resetWireGuardAttempts: Boolean = false,
     ) {
         if (!tunnelRequested) return
+        // While holding, the hold loop watches the network and starts the next
+        // round itself; other reconnect triggers must not stack on top of it.
+        if (holdingActive) return
         Log.i(
             TAG,
             "schedule reconnect reason=$reason immediate=$immediate " +
@@ -472,7 +583,7 @@ class LintasVpnService : VpnService() {
                 if (nextWireGuardAttempt) {
                     val next = wireGuardAttemptIndex + 1
                     if (currentProtocol != VpnProtocol.WIREGUARD || next !in wireGuardAttempts.indices) {
-                        failAndStop(
+                        onRoundExhausted(
                             transportFailureMessage(currentProtocol),
                             suggestMasque = currentProtocol == VpnProtocol.WIREGUARD,
                         )
@@ -487,7 +598,7 @@ class LintasVpnService : VpnService() {
                 }
                 if (nextMasqueAttempt) {
                     if (currentProtocol != VpnProtocol.MASQUE || masqueAttempt + 1 >= MAX_MASQUE_ATTEMPTS) {
-                        failAndStop(transportFailureMessage(VpnProtocol.MASQUE))
+                        onRoundExhausted(transportFailureMessage(VpnProtocol.MASQUE))
                         return@launch
                     }
                     masqueAttempt += 1
@@ -506,12 +617,12 @@ class LintasVpnService : VpnService() {
                     closeTransport()
                     VpnController.connecting(reconnecting = true)
                     armConnectWatchdog()
-                    val snapshot = awaitUsableNetwork()
+                    val snapshot = awaitUsableNetwork(
+                        maxWaitMs = if (sessionEstablished) NETWORK_WAIT_SHORT_MS else NETWORK_WAIT_TIMEOUT_MS,
+                    )
                     if (!tunnelRequested) return@launch
                     if (snapshot == null) {
-                        failAndStop(
-                            "Tidak ada koneksi internet. Sambungkan Wi-Fi atau data seluler lalu coba lagi.",
-                        )
+                        onRoundExhausted(NO_NETWORK_MESSAGE)
                         return@launch
                     }
                     lastNetworkSnapshot = snapshot
@@ -552,19 +663,149 @@ class LintasVpnService : VpnService() {
                         "SESSION",
                         "reconnect exception=${error.javaClass.simpleName} message=${error.message}",
                     )
-                    failAndStop(error.message ?: "Gagal menyambung ulang")
+                    onRoundExhausted(error.message ?: "Gagal menyambung ulang")
                 }
             }
         }
     }
 
-    private suspend fun awaitUsableNetwork(): UnderlyingNetworkMonitor.Snapshot? {
+    /**
+     * Called when a full retry round failed. A session that was connected at
+     * least once is held open and retried forever; only a first connect fails
+     * visibly so a broken setup does not hang on the very first attempt.
+     */
+    private fun onRoundExhausted(message: String, suggestMasque: Boolean = false) {
+        if (!tunnelRequested) return
+        if (!sessionEstablished) {
+            failAndStop(message, suggestMasque)
+            return
+        }
+        beginHold(suggestMasque = currentProtocol == VpnProtocol.WIREGUARD && suggestMasque)
+    }
+
+    private fun beginHold(suggestMasque: Boolean) {
+        if (!tunnelRequested || holdingActive) return
+        holdingActive = true
+        holdRound += 1
+        disarmConnectWatchdog()
+        val suggestWireGuard = currentProtocol == VpnProtocol.MASQUE
+        DiagnosticLog.log(
+            "HOLD",
+            "enter round=$holdRound protocol=${currentProtocol.wireValue} " +
+                "network=${snapshotLabel(networkMonitor?.snapshot())}",
+        )
+        updateNotification(holdNotificationText())
+        holdJob?.cancel()
+        holdJob = scope.launch {
+            try {
+                val backoff = holdBackoffMs(holdRound)
+                VpnController.holding(
+                    holdRound,
+                    suggestMasque = suggestMasque,
+                    suggestWireGuard = suggestWireGuard,
+                    nextRetryAtMillis = System.currentTimeMillis() + backoff,
+                )
+                DiagnosticLog.log("HOLD", "wait backoffMs=$backoff")
+                awaitHoldDelay(backoff, suggestMasque, suggestWireGuard)
+                if (!tunnelRequested) return@launch
+                if (VpnController.state.value.status == TunnelStatus.CONNECTED) {
+                    // A late attempt won while the hold timer was running.
+                    DiagnosticLog.log("HOLD", "late connect; hold cancelled")
+                    holdingActive = false
+                    return@launch
+                }
+                DiagnosticLog.log("HOLD", "retry round=$holdRound")
+                holdingActive = false
+                VpnController.clearNextRetryAt()
+                resetTransportAttempts()
+                scheduleReconnect("hold-retry", immediate = true)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                DiagnosticLog.log(
+                    "HOLD",
+                    "exception=${error.javaClass.simpleName} message=${error.message}",
+                )
+                if (tunnelRequested) {
+                    holdingActive = false
+                    beginHold(true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Sleeps out the backoff, but retries as soon as a usable network appears
+     * after being lost. The tunnel stays up the whole time.
+     */
+    private suspend fun awaitHoldDelay(
+        backoffMs: Long,
+        suggestMasque: Boolean,
+        suggestWireGuard: Boolean,
+    ) {
+        val monitor = networkMonitor ?: return
+        val deadline = System.currentTimeMillis() + backoffMs
+        val initialPath = monitor.snapshot().path
+        var networkMissing = initialPath.isEmpty()
+        if (networkMissing) {
+            DiagnosticLog.log("HOLD", "waiting for usable network")
+            updateNotification(getString(R.string.vpn_notification_hold_waiting))
+            VpnController.holding(
+                holdRound,
+                suggestMasque = suggestMasque,
+                suggestWireGuard = suggestWireGuard,
+                waitingForNetwork = true,
+                nextRetryAtMillis = deadline,
+            )
+        }
+        while (tunnelRequested && holdingActive && System.currentTimeMillis() < deadline) {
+            val snapshot = monitor.snapshot()
+            if (!snapshot.hasNetwork) {
+                if (!networkMissing) {
+                    DiagnosticLog.log("HOLD", "network lost while holding")
+                    updateNotification(getString(R.string.vpn_notification_hold_waiting))
+                    VpnController.holding(
+                        holdRound,
+                        suggestMasque = suggestMasque,
+                        suggestWireGuard = suggestWireGuard,
+                        waitingForNetwork = true,
+                        nextRetryAtMillis = deadline,
+                    )
+                    networkMissing = true
+                }
+            } else if (networkMissing || snapshot.path != initialPath) {
+                DiagnosticLog.log("HOLD", "network ready ${snapshotLabel(snapshot)}")
+                updateNotification(holdNotificationText())
+                VpnController.holding(
+                    holdRound,
+                    suggestMasque = suggestMasque,
+                    suggestWireGuard = suggestWireGuard,
+                    nextRetryAtMillis = deadline,
+                )
+                // A network just appeared or changed: do not sit out the
+                // remaining backoff, reconnect now.
+                return
+            }
+            delay(HOLD_POLL_MS)
+        }
+    }
+
+    private fun holdBackoffMs(round: Int): Long {
+        val index = (round - 1).coerceIn(0, HOLD_BACKOFF_MS.lastIndex)
+        return HOLD_BACKOFF_MS[index]
+    }
+
+    private fun holdNotificationText(): String {
+        return getString(R.string.vpn_notification_retrying, holdRound)
+    }
+
+    private suspend fun awaitUsableNetwork(maxWaitMs: Long = NETWORK_WAIT_TIMEOUT_MS): UnderlyingNetworkMonitor.Snapshot? {
         val monitor = networkMonitor ?: return null
         var snapshot = monitor.snapshot()
         if (snapshot.hasNetwork) return snapshot
 
         DiagnosticLog.log("NET", "waiting for usable network")
-        val deadline = System.currentTimeMillis() + NETWORK_WAIT_TIMEOUT_MS
+        val deadline = System.currentTimeMillis() + maxWaitMs
         while (tunnelRequested && System.currentTimeMillis() < deadline) {
             delay(NETWORK_WAIT_POLL_MS)
             snapshot = monitor.snapshot()
@@ -594,7 +835,14 @@ class LintasVpnService : VpnService() {
             if (!tunnelRequested) return@launch
             if (VpnController.state.value.status == TunnelStatus.CONNECTING) {
                 DiagnosticLog.log("SESSION", "connect watchdog timeout")
-                failAndStop("Koneksi tidak selesai. Periksa jaringan lalu coba lagi.")
+                if (sessionEstablished) {
+                    // A held session must survive a slow round: back off
+                    // instead of closing TUN. A late success still wins
+                    // because connected() clears the hold state.
+                    onRoundExhausted(transportFailureMessage(currentProtocol))
+                } else {
+                    failAndStop("Koneksi tidak selesai. Periksa jaringan lalu coba lagi.")
+                }
             }
         }
     }
@@ -705,6 +953,11 @@ class LintasVpnService : VpnService() {
                     VpnController.updateStats(stats[0], stats[1], rxBytes, netRx)
                     if (watchHandshake && !handshakeDone && netRx > 0L) {
                         handshakeDone = true
+                        sessionEstablished = true
+                        holdingActive = false
+                        holdRound = 0
+                        holdJob?.cancel()
+                        holdJob = null
                         if (transport == TunnelTransport.WIREGUARD) {
                             lastConnectedEndpoint = wireGuardAttempts.getOrNull(wireGuardAttemptIndex)
                         } else {
@@ -884,6 +1137,11 @@ class LintasVpnService : VpnService() {
         disarmConnectWatchdog()
         tunnelRequested = false
         initialConnect = false
+        holdingActive = false
+        holdRound = 0
+        sessionEstablished = false
+        holdJob?.cancel()
+        holdJob = null
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
@@ -902,6 +1160,11 @@ class LintasVpnService : VpnService() {
         disarmConnectWatchdog()
         tunnelRequested = false
         initialConnect = false
+        holdingActive = false
+        holdRound = 0
+        sessionEstablished = false
+        holdJob?.cancel()
+        holdJob = null
         connectJob?.cancel()
         connectJob = null
         reconnectJob?.cancel()
@@ -928,10 +1191,16 @@ class LintasVpnService : VpnService() {
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIFICATION_ID, buildNotification(), type)
+        WarpApiClient.network = networkMonitor?.selectedNetwork()
+        val notification = if (holdingActive) {
+            buildNotification(holdNotificationText())
+        } else {
+            buildNotification()
+        }
+        ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, type)
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(detail: String? = null, title: String? = null): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -946,14 +1215,22 @@ class LintasVpnService : VpnService() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_lintas)
-            .setContentTitle(getString(R.string.vpn_notification_title))
-            .setContentText(getString(R.string.vpn_notification_text))
+            .setContentTitle(title ?: getString(R.string.vpn_notification_title))
+            .setContentText(detail ?: getString(R.string.vpn_notification_text))
             .setContentIntent(openIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, getString(R.string.vpn_notification_stop), stopIntent)
             .build()
+    }
+
+    private fun updateNotification(detail: String, title: String? = null) {
+        val manager = getSystemService(NotificationManager::class.java)
+        runCatching {
+            manager.notify(NOTIFICATION_ID, buildNotification(detail, title))
+        }
     }
 
     private fun createNotificationChannel() {
@@ -1004,7 +1281,9 @@ class LintasVpnService : VpnService() {
         const val ACTION_START = "app.lintas.action.START"
         const val ACTION_START_MASQUE = "app.lintas.action.START_MASQUE"
         const val ACTION_STOP = "app.lintas.action.STOP"
+        const val ACTION_SWITCH = "app.lintas.action.SWITCH"
         const val ACTION_PROBE = "app.lintas.action.PROBE"
+        const val EXTRA_PROTOCOL = "app.lintas.extra.PROTOCOL"
         private const val TAG = "LintasVpn"
         private const val MASQUE_SNI = "consumer-masque.cloudflareclient.com"
         private const val CHANNEL_ID = "lintas_vpn"
@@ -1016,10 +1295,15 @@ class LintasVpnService : VpnService() {
         private const val MAX_MASQUE_ATTEMPTS = 3
         private const val FAILED_IDLE_STOP_MS = 30_000L
         private const val NETWORK_WAIT_TIMEOUT_MS = 20_000L
+        private const val NETWORK_WAIT_SHORT_MS = 3_000L
         private const val NETWORK_WAIT_POLL_MS = 500L
+        private const val HOLD_POLL_MS = 1_000L
+        private val HOLD_BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
         private const val CONNECT_WATCHDOG_MS = 60_000L
         private const val PROBE_TIMEOUT_MS = 3500
         private const val MAX_DNS_RESPONSE = 1500
+        private const val NO_NETWORK_MESSAGE =
+            "Tidak ada koneksi internet. Sambungkan Wi-Fi atau data seluler lalu coba lagi."
     }
 }
 

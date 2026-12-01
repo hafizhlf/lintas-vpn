@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.14 - 2026-12-01
+
+- Keep the tunnel up when the network fails instead of dropping the VPN.
+  After a session has connected once, a failed reconnect now holds the
+  session, shows **Menyambung ulang** / **Menahan rute**, and keeps retrying
+  until the network returns or the user presses **Hentikan**.
+- Retry rounds back off from 5 to 30 seconds, and a network that comes back
+  triggers an immediate retry instead of waiting out the timer.
+- Resolve endpoint hosts through the underlying network, since the default
+  resolver points into the dead tunnel while holding.
+- Route WARP API calls over the underlying network too, so switching protocol
+  while holding works without tearing the tunnel down.
+- Offer **COBA WIREGUARD** / **COBA MASQUE** during a hold, switching protocol
+  in place.
+- The main button stays active while reconnecting and acts as **Hentikan**.
+- A first connect that never succeeded still fails with a visible error rather
+  than holding, so a broken setup does not hang.
+
 ## 1.0.13 - 2026-11-26
 
 - Keep network handovers visible as **Menyambung ulang** and wait up to 20

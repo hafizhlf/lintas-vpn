@@ -44,7 +44,12 @@ data class TunnelState(
     val startedAtMillis: Long? = null,
     val error: String? = null,
     val suggestMasque: Boolean = false,
+    val suggestWireGuard: Boolean = false,
     val reconnecting: Boolean = false,
+    val holding: Boolean = false,
+    val retryRound: Int = 0,
+    val waitingForNetwork: Boolean = false,
+    val nextRetryAtMillis: Long? = null,
 )
 
 object VpnController {
@@ -69,6 +74,18 @@ object VpnController {
         val intent = Intent(context, LintasVpnService::class.java)
             .setAction(LintasVpnService.ACTION_STOP)
         runCatching { context.startService(intent) }
+    }
+
+    /**
+     * Switches transport without tearing down the TUN. Used by the suggestion
+     * chip while a session is held, so the user can still escape a blocked
+     * protocol without stopping and re-establishing the VPN.
+     */
+    fun switchProtocol(context: Context, protocol: VpnProtocol) {
+        val intent = Intent(context, LintasVpnService::class.java)
+            .setAction(LintasVpnService.ACTION_SWITCH)
+            .putExtra(LintasVpnService.EXTRA_PROTOCOL, protocol.wireValue)
+        runCatching { ContextCompat.startForegroundService(context, intent) }
     }
 
     fun probe(context: Context) {
@@ -101,12 +118,50 @@ object VpnController {
                 status = TunnelStatus.CONNECTING,
                 error = null,
                 suggestMasque = false,
+                suggestWireGuard = false,
                 reconnecting = reconnecting,
+                holding = false,
+                retryRound = 0,
+                waitingForNetwork = false,
+                nextRetryAtMillis = null,
             )
         }
         if (_probeState.value.status != ProbeStatus.IDLE) {
             _probeState.value = ProbeState()
         }
+    }
+
+    /**
+     * The tunnel is kept open while the transport is retried. Unlike [error],
+     * this is not terminal: the service keeps trying until the user stops it.
+     */
+    internal fun holding(
+        retryRound: Int,
+        suggestMasque: Boolean = false,
+        suggestWireGuard: Boolean = false,
+        waitingForNetwork: Boolean = false,
+        nextRetryAtMillis: Long? = null,
+    ) {
+        _state.update {
+            it.copy(
+                status = TunnelStatus.CONNECTING,
+                error = null,
+                suggestMasque = suggestMasque,
+                suggestWireGuard = suggestWireGuard,
+                reconnecting = true,
+                holding = true,
+                retryRound = retryRound,
+                waitingForNetwork = waitingForNetwork,
+                nextRetryAtMillis = nextRetryAtMillis,
+            )
+        }
+        if (_probeState.value.status != ProbeStatus.IDLE) {
+            _probeState.value = ProbeState()
+        }
+    }
+
+    internal fun clearNextRetryAt() {
+        _state.update { it.copy(nextRetryAtMillis = null) }
     }
 
     internal fun connected(transport: TunnelTransport) {
@@ -118,7 +173,12 @@ object VpnController {
                 startedAtMillis = startedAt,
                 error = null,
                 suggestMasque = false,
+                suggestWireGuard = false,
                 reconnecting = false,
+                holding = false,
+                retryRound = 0,
+                waitingForNetwork = false,
+                nextRetryAtMillis = null,
             )
         }
     }

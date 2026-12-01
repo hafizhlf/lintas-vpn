@@ -48,6 +48,12 @@ Cloudflare without a relay or account server.
 ### Built to stay connected
 
 - Restarts the transport when the active Wi-Fi or cellular path changes.
+- Holds the tunnel open when a reconnect keeps failing: traffic is paused, the
+  session shows **Menahan rute**, and Lintas keeps retrying with backoff until
+  the network returns or you press **Hentikan**. Your other apps stay offline
+  during the hold, which is the point of not dropping the VPN.
+- Resolves endpoint hosts and calls the WARP API over the underlying network, so
+  a dead tunnel cannot block its own recovery.
 - Keeps the TUN interface up during a handover, so existing TCP sessions are
   not torn down.
 - MASQUE keepalive and idle-timeout recovery.
@@ -93,7 +99,7 @@ A WARP+ license key is optional.
 Verify the download with the `SHA256SUMS` asset from the same release:
 
 ```bash
-sha256sum lintas-1.0.13.apk
+sha256sum lintas-1.0.14.apk
 ```
 
 ### Update checks

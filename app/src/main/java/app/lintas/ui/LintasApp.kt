@@ -172,7 +172,7 @@ fun LintasApp(
         mutableStateOf(VpnPreferences.loadExcludedApps(context))
     }
     val connected = tunnel.status == TunnelStatus.CONNECTED
-    val nowMillis = rememberNow(connected)
+    val nowMillis = rememberNow(connected || tunnel.holding)
     val downloadSpeed = rememberDownloadSpeed(tunnel)
     val updateAvailable = update.status == UpdateStatus.AVAILABLE
 
@@ -183,7 +183,7 @@ fun LintasApp(
     }
 
     LaunchedEffect(tunnel.status) {
-        if (tunnel.status != TunnelStatus.CONNECTED) showDisconnect = false
+        if (tunnel.status == TunnelStatus.IDLE) showDisconnect = false
     }
 
     LaunchedEffect(warpPlusState.success) {
@@ -236,6 +236,11 @@ fun LintasApp(
                             onConnect(VpnProtocol.MASQUE)
                         },
                         onAskDisconnect = { showDisconnect = true },
+                        onSwitchProtocol = { next ->
+                            protocolName = next.name
+                            VpnPreferences.saveProtocol(context, next)
+                            VpnController.switchProtocol(context, next)
+                        },
                     )
                     1 -> RouteScreen(
                         tunnel = tunnel,
@@ -634,11 +639,13 @@ private fun HomeScreen(
     nowMillis: Long,
     onConnect: () -> Unit,
     onConnectMasque: () -> Unit,
+    onSwitchProtocol: (VpnProtocol) -> Unit,
     onAskDisconnect: () -> Unit,
 ) {
     val connected = tunnel.status == TunnelStatus.CONNECTED
     val connecting = tunnel.status == TunnelStatus.CONNECTING
     val reconnecting = connecting && tunnel.reconnecting
+    val holding = reconnecting && tunnel.holding
     val error = tunnel.status == TunnelStatus.ERROR
     val testMode = connected && tunnel.transport == TunnelTransport.SPIKE
     val protected = connected && !testMode
@@ -648,8 +655,23 @@ private fun HomeScreen(
     val data = if (connected) formatBytes(totalBytes) else "—"
     val speedLabel = if (connected) formatSpeed(speed) else "—"
     val date = todayLabel()
+    val holdLead = when {
+        holding && tunnel.waitingForNetwork ->
+            "Menunggu jaringan. Trafik ditahan sampai rute tersambung lagi."
+        holding -> {
+            val seconds = tunnel.nextRetryAtMillis
+                ?.let { ((it - nowMillis) / 1000L).coerceAtLeast(0L) }
+            if (seconds != null && seconds > 0L) {
+                "Jaringan bermasalah. Mencoba lagi dalam ${seconds}s (putaran ${tunnel.retryRound})."
+            } else {
+                "Jaringan bermasalah. Mencoba lagi sekarang (putaran ${tunnel.retryRound})."
+            }
+        }
+        else -> ""
+    }
 
     val kicker = when {
+        holding -> "MENAHAN RUTE"
         reconnecting -> "MENYESUAIKAN RUTE"
         connecting -> "MEMVALIDASI IZIN"
         protected -> "SESI WARP AKTIF"
@@ -663,6 +685,7 @@ private fun HomeScreen(
         else -> PaperFaint
     }
     val title = when {
+        holding -> "Menyambung ulang"
         reconnecting -> "Menyambung ulang"
         connecting -> "Menyiapkan izin"
         protected -> "Terlindungi"
@@ -671,6 +694,7 @@ private fun HomeScreen(
         else -> "Siap berangkat"
     }
     val lead = when {
+        holding -> holdLead
         reconnecting -> "Jaringan berubah. Lintas sedang menyiapkan rute baru."
         connecting -> "Menyiapkan tunnel dan memvalidasi tiket perjalanan."
         protected -> "Trafik Anda menyeberang lewat Cloudflare."
@@ -679,14 +703,14 @@ private fun HomeScreen(
         else -> "Tiket belum divalidasi. Berangkat untuk memulai perjalanan."
     }
     val actionLabel = when {
-        reconnecting -> "Menyambung ulang…"
+        reconnecting -> "Hentikan"
         connecting -> "Menyiapkan izin…"
         connected -> "Tutup sesi"
         error -> "Coba lagi"
         else -> "Berangkat"
     }
     val actionNote = when {
-        reconnecting -> "MOHON TUNGGU, RUTE SEDANG DISESUAIKAN"
+        reconnecting -> "TEKAN UNTUK MENGHENTIKAN VPN"
         connecting -> "MOHON TUNGGU, CAP SEDANG DIPROSES"
         connected -> "TEKAN UNTUK MENGAKHIRI PERJALANAN"
         error -> "TEKAN UNTUK MENCOBA LAGI"
@@ -694,6 +718,8 @@ private fun HomeScreen(
     }
 
     val journalText = when {
+        holding && tunnel.waitingForNetwork -> "Jaringan hilang.\nMenunggu jaringan, trafik ditahan."
+        holding -> "Jaringan bermasalah.\nMenyambung ulang rute."
         reconnecting -> "Jaringan berubah.\nMenyambung ulang rute."
         connecting -> "Sedang memvalidasi izin.\nMohon tunggu sebentar."
         protected -> "Berangkat ${formatClock(tunnel.startedAtMillis)} dari perangkat ini.\nMelintas Cloudflare ${activeProtocol.label.uppercase(Locale.US)}."
@@ -702,6 +728,7 @@ private fun HomeScreen(
         else -> "Tidak ada perjalanan aktif.\nTiket menunggu di meja."
     }
     val journalMeta = when {
+        holding -> "MENAHAN RUTE"
         reconnecting -> "MENYESUAIKAN RUTE"
         connecting -> "MEMPROSES IZIN"
         connected -> "$duration · $data · $date"
@@ -714,6 +741,7 @@ private fun HomeScreen(
         else -> StampGreen
     }
     val sealTop = when {
+        holding -> "MENAHAN"
         reconnecting -> "MENYESUAIKAN"
         connecting -> "MEMPROSES"
         protected -> "TERLINDUNGI"
@@ -722,6 +750,7 @@ private fun HomeScreen(
         else -> "SIAP"
     }
     val sealMiddle = when {
+        holding -> "RUTE"
         reconnecting -> "RUTE"
         connecting -> "IZIN"
         protected -> "CLOUDFLARE"
@@ -800,10 +829,16 @@ private fun HomeScreen(
         LintasActionButton(
             label = actionLabel,
             solid = !connected && !connecting,
-            enabled = !connecting,
-            onClick = { if (connected) onAskDisconnect() else onConnect() },
+            enabled = !connecting || reconnecting,
+            onClick = {
+                when {
+                    reconnecting -> onAskDisconnect()
+                    connected -> onAskDisconnect()
+                    else -> onConnect()
+                }
+            },
             icon = {
-                if (connecting) {
+                if (connecting && !reconnecting) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(14.dp),
                         strokeWidth = 1.8.dp,
@@ -828,7 +863,7 @@ private fun HomeScreen(
             textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(top = 5.dp),
         )
-        if (error && tunnel.suggestMasque) {
+        if (tunnel.suggestMasque && (error || reconnecting)) {
             Spacer(Modifier.height(8.dp))
             Text(
                 "COBA MASQUE",
@@ -842,7 +877,36 @@ private fun HomeScreen(
                     .align(Alignment.CenterHorizontally)
                     .clip(CircleShape)
                     .border(1.dp, StampOrange.copy(alpha = 0.35f), CircleShape)
-                    .clickable(role = Role.Button, onClick = onConnectMasque)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = {
+                            if (reconnecting) {
+                                onSwitchProtocol(VpnProtocol.MASQUE)
+                            } else {
+                                onConnectMasque()
+                            }
+                        },
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        } else if (tunnel.suggestWireGuard && reconnecting) {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                "COBA WIREGUARD",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                ),
+                color = StampOrange,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .clip(CircleShape)
+                    .border(1.dp, StampOrange.copy(alpha = 0.35f), CircleShape)
+                    .clickable(
+                        role = Role.Button,
+                        onClick = { onSwitchProtocol(VpnProtocol.WIREGUARD) },
+                    )
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
@@ -1426,6 +1490,7 @@ private fun RouteScreen(
     val endpoint = endpointLabel(identity, tunnel, protocol)
     val warpAddress = identity?.ipv4?.substringBefore('/') ?: "Belum tersedia"
     val statusLabel = when {
+        reconnecting -> "MENAHAN"
         connecting -> "PROSES"
         connected -> if (testMode) "UJI" else "AKTIF"
         error -> "GANGGUAN"
@@ -1819,6 +1884,7 @@ private fun SessionScreen(
     val connected = tunnel.status == TunnelStatus.CONNECTED
     val connecting = tunnel.status == TunnelStatus.CONNECTING
     val reconnecting = connecting && tunnel.reconnecting
+    val holding = reconnecting && tunnel.holding
     val error = tunnel.status == TunnelStatus.ERROR
     val testMode = connected && tunnel.transport == TunnelTransport.SPIKE
     val visibleProtocol = sessionProtocolOf(tunnel) ?: protocol
@@ -1829,6 +1895,7 @@ private fun SessionScreen(
     val speedLabel = if (connected) formatSpeed(speed) else "—"
     val date = todayLabel()
     val statusLabel = when {
+        holding -> "MENAHAN"
         connecting -> "PROSES"
         connected -> if (testMode) "UJI" else "AKTIF"
         error -> "GAGAL"
@@ -1840,6 +1907,7 @@ private fun SessionScreen(
         else -> PaperFaint
     }
     val cardLabel = when {
+        holding -> "MENAHAN RUTE"
         reconnecting -> "MENYESUAIKAN RUTE"
         connecting -> "MEMVALIDASI IZIN"
         connected -> "SESI BERJALAN"
@@ -1847,6 +1915,9 @@ private fun SessionScreen(
         else -> "TIDAK ADA SESI"
     }
     val note = when {
+        holding && tunnel.waitingForNetwork ->
+            "Jaringan hilang. Trafik ditahan sampai tersambung lagi."
+        holding -> "Jaringan bermasalah. Menyambung ulang (putaran ${tunnel.retryRound})."
         reconnecting -> "Jaringan berubah. Menyambung ulang rute."
         connecting -> "Izin sedang divalidasi. Mohon tunggu."
         connected -> "Berangkat ${formatClock(tunnel.startedAtMillis)} · Perangkat ini → Cloudflare."

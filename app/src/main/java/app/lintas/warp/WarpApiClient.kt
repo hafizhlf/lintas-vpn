@@ -1,21 +1,26 @@
 package app.lintas.warp
 
+import android.net.Network
 import android.os.Build
 import app.lintas.vpn.VpnProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
 import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 object WarpApiClient {
     private const val BASE_URL = "https://api.cloudflareclient.com"
@@ -23,10 +28,50 @@ object WarpApiClient {
     private const val USER_AGENT = "WARP for Android"
     private const val CLIENT_VERSION = "a-6.35-4471"
     private val jsonMediaType = "application/json; charset=UTF-8".toMediaType()
+
+    /**
+     * Underlying (non-VPN) network used for the API. While a tunnel is up the
+     * default route sends API traffic into the TUN, which is exactly what is
+     * dead during a reconnect, so calls would time out and kill the session.
+     */
+    @Volatile var network: Network? = null
+
+    private val socketFactory = object : SocketFactory() {
+        override fun createSocket(): Socket {
+            val socket = Socket()
+            network?.let { active -> runCatching { active.bindSocket(socket) } }
+            return socket
+        }
+
+        override fun createSocket(host: String?, port: Int): Socket =
+            createSocket().apply { connect(java.net.InetSocketAddress(host, port)) }
+
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            createSocket(host, port)
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket =
+            createSocket().apply { connect(java.net.InetSocketAddress(host, port)) }
+
+        override fun createSocket(
+            address: InetAddress?,
+            port: Int,
+            localAddress: InetAddress?,
+            localPort: Int,
+        ): Socket = createSocket(address, port)
+    }
+
     private val client = OkHttpClient.Builder()
         .callTimeout(30, TimeUnit.SECONDS)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
+        .socketFactory(socketFactory)
+        .dns(object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                val active = network ?: return Dns.SYSTEM.lookup(hostname)
+                return runCatching { active.getAllByName(hostname).toList() }
+                    .getOrElse { Dns.SYSTEM.lookup(hostname) }
+            }
+        })
         .build()
 
     suspend fun register(): WarpIdentity = withContext(Dispatchers.IO) {
