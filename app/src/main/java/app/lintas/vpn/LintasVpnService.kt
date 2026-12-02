@@ -1092,7 +1092,10 @@ class LintasVpnService : VpnService() {
                                 "STATS",
                                 "transport=$transport txRate=${txRate}B/s rxRate=${rxRate}B/s " +
                                     "packets=${stats[0]} tx=$txNow rx=$rxNow " +
-                                    "netRx=${stats.getOrElse(2) { 0L }}",
+                                    "netRx=${stats.getOrElse(2) { 0L }} " +
+                                    "burst=${stats.getOrElse(7) { 0L }} " +
+                                    "dropped=${stats.getOrElse(6) { 0L }} " +
+                                    "txDrop=${stats.getOrElse(8) { 0L }}",
                             )
                             lastTxBytes = txNow
                             lastRxBytes = rxNow
@@ -1439,9 +1442,12 @@ class LintasVpnService : VpnService() {
         private const val PROBE_TIMEOUT_MS = 3500
         private const val SYSTEM_DNS_PROBE_TIMEOUT_MS = 6_000L
         private const val STATS_RATE_INTERVAL_MS = 10_000L
-        // 4 MB is far above Android's default (~64 KB) and below most kernels'
-        // rmem_max, so the kernel clamps instead of failing the call.
-        private const val UDP_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
+        // Large enough that a burst of a few hundred datagrams does not overrun
+        // the socket, small enough that it cannot hold seconds of traffic. An
+        // oversized buffer does not drop anything, it just queues, and queued
+        // packets turn into the "everything answers after five seconds" feeling
+        // instead of a fast tunnel. The kernel clamps to its own maximum.
+        private const val UDP_SOCKET_BUFFER_BYTES = 1024 * 1024
         private const val MAX_DNS_RESPONSE = 1500
         private const val NO_NETWORK_MESSAGE =
             "Tidak ada koneksi internet. Sambungkan Wi-Fi atau data seluler lalu coba lagi."

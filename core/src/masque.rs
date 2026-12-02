@@ -21,6 +21,11 @@ const UDP_BUFFER: usize = 65_535;
 /// Packets handled per poll wakeup before yielding back to `poll`.
 const DRAIN_BATCH: usize = 64;
 
+/// Depth of quiche's DATAGRAM send queue. Small on purpose: this is a latency
+/// budget, not a throughput knob. Packets wait here until congestion control
+/// releases them, so a deep queue means late answers with nothing lost.
+const DGRAM_QUEUE_LEN: usize = 64;
+
 /// A clock jump larger than this means the device slept: quiche's timers use
 /// CLOCK_MONOTONIC and did not advance, so the connection cannot tell that its
 /// path may be gone. Since the idle timeout we advertise is 30 s, a longer gap
@@ -80,7 +85,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     quic_config.set_initial_max_streams_bidi(100);
     quic_config.set_initial_max_streams_uni(100);
     quic_config.set_disable_active_migration(true);
-    quic_config.enable_dgram(true, 1000, 1000);
+    quic_config.enable_dgram(true, 1000, DGRAM_QUEUE_LEN);
 
     let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
     ring::rand::SystemRandom::new()
@@ -299,6 +304,14 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                         datagram_buf.clear();
                         datagram_buf.extend_from_slice(&flow_prefix);
                         datagram_buf.extend_from_slice(packet);
+                        // The queue is capped (see ENABLE_DGRAM). Once full,
+                        // dgram_send reports Done and the packet is silently
+                        // dropped, so stop pulling from the TUN and let the
+                        // kernel queue provide the back-pressure instead.
+                        if conn.is_dgram_send_queue_full() {
+                            stats.dropped_tx.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
                         match conn.dgram_send(&datagram_buf) {
                             Ok(()) => {
                                 stats.packets.fetch_add(1, Ordering::Relaxed);
@@ -320,11 +333,13 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
             if poll_fds[1].revents & libc::POLLIN != 0 {
                 // A bulk download delivers a burst of datagrams per wakeup;
                 // handling one per loop iteration leaves the rest queued.
+                let mut burst = 0u64;
                 for _ in 0..DRAIN_BATCH {
                     let n = match recv_into(config.udp_fd, &mut in_buf) {
                         Ok(n) => n,
                         Err(_) => break,
                     };
+                    burst += 1;
                     stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                     let recv_info = quiche::RecvInfo {
                         to: config.local,
@@ -337,6 +352,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                         break;
                     }
                 }
+                stats.net_rx_burst.fetch_max(burst, Ordering::Relaxed);
             }
         }
 
@@ -514,9 +530,31 @@ fn write_tun(fd: i32, packet: &[u8], stats: &Stats) {
     stats
         .rx_bytes
         .fetch_add(packet.len() as u64, Ordering::Relaxed);
+    // The TUN fd is blocking. If the kernel queue behind it is full, a plain
+    // write parks this loop, and the loop is the only thing that reads ACKs and
+    // runs quiche's timers. One stalled write therefore freezes the whole
+    // connection for as long as the app on the other side takes to drain, which
+    // is exactly what "the tunnel answers after several seconds" feels like.
+    // Wait for writability first and drop the packet when it never comes: a
+    // lost packet is recoverable, a frozen transport is not.
+    if !writable(fd) {
+        stats.dropped_rx.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     unsafe {
         libc::write(fd, packet.as_ptr() as *const libc::c_void, packet.len());
     }
+}
+
+/// Non-blocking "can a write go through now?" check, the counterpart of
+/// `readable` for the blocking TUN fd.
+fn writable(fd: i32) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
 }
 
 fn parse_datagram<'a>(datagram: &'a [u8], expected_flow_id: u64) -> Option<&'a [u8]> {

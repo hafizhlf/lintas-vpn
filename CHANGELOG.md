@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.22 - 2026-12-02
+
+- Fix the tunnel answering several seconds late on MASQUE. The QUIC DATAGRAM
+  send queue was allowed to hold 1000 frames, so under load packets waited
+  behind a backlog while congestion control worked through it. Nothing was
+  lost, which is why it felt like "not responsive" rather than "slow": measured
+  round-trip times rose from 16 ms to 4–10 s the moment a bulk transfer ran.
+  The queue is now 64 frames, about 100 ms of traffic, and the loop stops
+  reading the TUN when it is full so the kernel queue provides the pacing.
+- Write to the TUN only when it is writable. The fd is blocking, so one full
+  kernel queue parked the only loop that reads ACKs and runs the QUIC timers,
+  freezing the whole connection until the app drained.
+- Lower the tunnel socket buffer from 4 MB to 1 MB. A large buffer does not
+  drop, it queues, and queued packets become latency instead of throughput.
+- Log `burst=` (largest datagram batch per wakeup), `dropped=` (packets
+  discarded because the TUN was not writable) and `txDrop=` (packets refused
+  because the QUIC send queue was full), so an unresponsive tunnel can be told
+  apart from a slow one in the diagnostics log.
+
+Measured on the emulator with a 200 MB download in parallel: interactive TCP
+connects went from 4–10 s to 16–34 ms, with throughput unchanged at about
+2 MB/s on a 20 Mbps link.
+
 ## 1.0.21 - 2026-12-02
 
 - Choose the DNS resolver the tunnel uses, from **Dokumen → Preferensi → DNS**.
