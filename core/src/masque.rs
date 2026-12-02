@@ -233,9 +233,10 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
 
     let mut last_rx = boottime();
     let mut last_keepalive = boottime();
-    // Detect a suspend without relying on a wake callback: if the clock jumps
-    // further than one keepalive interval, the device slept and the QUIC
-    // connection went stale while it was gone.
+    // Detect a suspend without relying on a wake callback: `boottime` keeps
+    // counting while the device sleeps, so a gap much larger than one poll
+    // timeout proves the device was gone — and quiche's CLOCK_MONOTONIC timers
+    // never saw that time pass.
     let mut last_tick = boottime();
 
     let mut poll_fds = [
