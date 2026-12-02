@@ -18,6 +18,13 @@ mod masque;
 /// the path is treated as dead and handed back to the service to reconnect.
 const WIREGUARD_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Packets handled per poll wakeup before yielding back to `poll`.
+///
+/// Reading a single datagram per wakeup caps throughput at one packet per
+/// loop iteration. Draining a bounded batch keeps latency low for interactive
+/// traffic while letting bulk transfers use the socket buffers.
+const DRAIN_BATCH: usize = 64;
+
 /// WireGuard message types that prove a peer holds the current session keys.
 /// A handshake initiation (1) or cookie reply (3) arrives without one.
 const WIREGUARD_HANDSHAKE_RESPONSE: u8 = 2;
@@ -178,14 +185,20 @@ fn wireguard_loop(
             }
 
             if poll_fds[0].revents & libc::POLLIN != 0 {
-                let read = unsafe {
-                    libc::read(
-                        tun_fd,
-                        tun_buf.as_mut_ptr() as *mut libc::c_void,
-                        tun_buf.len(),
-                    )
-                };
-                if read > 0 {
+                // Drain the TUN in a bounded batch, but only while more data is
+                // already queued: the fd is blocking, so a plain second read
+                // would hang the loop and stop timers and incoming packets.
+                for _ in 0..DRAIN_BATCH {
+                    let read = unsafe {
+                        libc::read(
+                            tun_fd,
+                            tun_buf.as_mut_ptr() as *mut libc::c_void,
+                            tun_buf.len(),
+                        )
+                    };
+                    if read <= 0 {
+                        break;
+                    }
                     stats.packets.fetch_add(1, Ordering::Relaxed);
                     stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
 
@@ -202,19 +215,25 @@ fn wireguard_loop(
                         }
                         _ => {}
                     }
+                    if !readable(tun_fd) {
+                        break;
+                    }
                 }
             }
 
             if poll_fds[1].revents & libc::POLLIN != 0 {
-                let read = unsafe {
-                    libc::recv(
-                        udp_fd,
-                        udp_buf.as_mut_ptr() as *mut libc::c_void,
-                        udp_buf.len(),
-                        0,
-                    )
-                };
-                if read > 0 {
+                for _ in 0..DRAIN_BATCH {
+                    let read = unsafe {
+                        libc::recv(
+                            udp_fd,
+                            udp_buf.as_mut_ptr() as *mut libc::c_void,
+                            udp_buf.len(),
+                            0,
+                        )
+                    };
+                    if read <= 0 {
+                        break;
+                    }
                     stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                     strip_client_id(&mut udp_buf[..read as usize]);
 
@@ -266,6 +285,9 @@ fn wireguard_loop(
                             }
                         }
                     }
+                    if !readable(udp_fd) {
+                        break;
+                    }
                 }
             }
         }
@@ -316,6 +338,17 @@ fn wireguard_loop(
     }
 
     Ok(())
+}
+
+/// Non-blocking "is there more data?" check used to stop a drain batch before
+/// a blocking read would park the loop.
+fn readable(fd: i32) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
 }
 
 fn udp_send(fd: i32, packet: &[u8], peer: SocketAddr, stats: &Stats) {

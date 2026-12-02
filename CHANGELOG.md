@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.19 - 2026-12-02
+
+- Make the data path carry more than one packet per wakeup. Both transports
+  read a single datagram from the TUN device and a single datagram from the
+  socket each time `poll` returned, so throughput was capped no matter how fast
+  the link was. Each loop now drains a bounded batch of 64, checking with a
+  zero-timeout `poll` that more data is queued before each extra read; the TUN
+  fd is blocking, so that check is what keeps the loop from parking and
+  stalling its own timers.
+- Ask for a 4 MB send and receive buffer on the tunnel UDP socket. Android
+  defaults to roughly 64 KB, which a bulk transfer overruns, and the kernel
+  then drops packets in a way that looks like a slow tunnel. The kernel clamps
+  the request to its own maximum; the log line now records the effective size
+  next to the bound network.
+- Log throughput instead of only cumulative counters. The `STATS` line now
+  reports `txRate` and `rxRate` in bytes per second over a 10 s window, which is
+  what makes "slow" measurable in a diagnostics log.
+- Treat a long suspend as a dead path on MASQUE. quiche times its connection
+  with `CLOCK_MONOTONIC`, which stops while the device sleeps, so a connection
+  the server had already dropped still looked healthy. The loop now measures
+  the gap with `CLOCK_BOOTTIME`; a gap longer than the advertised 30 s idle
+  timeout rebuilds the connection instead of sending into a dead path, which is
+  what made the tunnel feel slow for a while after waking the phone.
+- Reuse one buffer per outgoing MASQUE datagram instead of allocating a `Vec`
+  for every packet in the bulk path.
+
 ## 1.0.18 - 2026-12-02
 
 - Update quiche from 0.22.0 to 0.30.1, the current release.

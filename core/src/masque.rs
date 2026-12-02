@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{bail, Result};
 use octets::{Octets, OctetsMut};
@@ -18,6 +18,15 @@ const IDLE_TIMEOUT_MS: u64 = 30_000;
 const TUN_BUFFER: usize = 2048;
 const UDP_BUFFER: usize = 65_535;
 
+/// Packets handled per poll wakeup before yielding back to `poll`.
+const DRAIN_BATCH: usize = 64;
+
+/// A clock jump larger than this means the device slept: quiche's timers use
+/// CLOCK_MONOTONIC and did not advance, so the connection cannot tell that its
+/// path may be gone. Since the idle timeout we advertise is 30 s, a longer gap
+/// means the server has already dropped the connection.
+const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(30);
+
 pub struct MasqueConfig {
     pub tun_fd: i32,
     pub udp_fd: i32,
@@ -27,6 +36,25 @@ pub struct MasqueConfig {
     pub local: SocketAddr,
     pub sni: String,
     pub endpoint_pub_key_pem: Option<String>,
+}
+
+/// Monotonic clock that keeps counting while the device is suspended.
+///
+/// `std::time::Instant` is CLOCK_MONOTONIC on Android, which does **not**
+/// advance during deep sleep. A QUIC connection that died while the phone was
+/// asleep therefore looked fresh on wake, and the tunnel kept sending into a
+/// dead path until the next network change. CLOCK_BOOTTIME includes suspend
+/// time, so the liveness and keepalive checks below see the real gap.
+fn boottime() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    if rc != 0 {
+        return Duration::from_secs(0);
+    }
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
 pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Result<()> {
@@ -73,15 +101,16 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     let mut in_buf = vec![0u8; UDP_BUFFER];
     let mut tun_buf = vec![0u8; TUN_BUFFER];
     let mut dgram_buf = vec![0u8; UDP_BUFFER];
+    let mut datagram_buf = Vec::with_capacity(TUN_BUFFER + 16);
 
-    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let handshake_deadline = boottime() + HANDSHAKE_TIMEOUT;
     flush(&mut conn, config.udp_fd, config.peer, &mut out)?;
 
     while !conn.is_established() {
         if stop.load(Ordering::Relaxed) {
             bail!("stopped");
         }
-        if Instant::now() > handshake_deadline {
+        if boottime() > handshake_deadline {
             bail!("MASQUE handshake timeout");
         }
         let wait = conn
@@ -137,13 +166,13 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         .map_err(|e| anyhow::anyhow!("CONNECT request: {e}"))?;
     flush(&mut conn, config.udp_fd, config.peer, &mut out)?;
 
-    let connect_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let connect_deadline = boottime() + HANDSHAKE_TIMEOUT;
     let mut established = false;
     while !established {
         if stop.load(Ordering::Relaxed) {
             bail!("stopped");
         }
-        if Instant::now() > connect_deadline {
+        if boottime() > connect_deadline {
             bail!("MASQUE CONNECT timeout");
         }
         let wait = conn
@@ -202,8 +231,12 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     // never received its IP flow.
     stats.established.store(true, Ordering::Relaxed);
 
-    let mut last_rx = Instant::now();
-    let mut last_keepalive = Instant::now();
+    let mut last_rx = boottime();
+    let mut last_keepalive = boottime();
+    // Detect a suspend without relying on a wake callback: if the clock jumps
+    // further than one keepalive interval, the device slept and the QUIC
+    // connection went stale while it was gone.
+    let mut last_tick = boottime();
 
     let mut poll_fds = [
         libc::pollfd {
@@ -243,43 +276,64 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
             }
 
             if poll_fds[0].revents & libc::POLLIN != 0 {
-                let n = unsafe {
-                    libc::read(
-                        config.tun_fd,
-                        tun_buf.as_mut_ptr() as *mut libc::c_void,
-                        tun_buf.len(),
-                    )
-                };
-                if n > 0 {
+                // TUN_BUFFER is one MTU, so a shallow drain still reads what the
+                // kernel queued; `readable` stops before a blocking read parks
+                // the loop and stalls the QUIC timers.
+                for _ in 0..DRAIN_BATCH {
+                    let n = unsafe {
+                        libc::read(
+                            config.tun_fd,
+                            tun_buf.as_mut_ptr() as *mut libc::c_void,
+                            tun_buf.len(),
+                        )
+                    };
+                    if n <= 0 {
+                        break;
+                    }
                     let packet = &mut tun_buf[..n as usize];
                     if prepare_outgoing(packet).is_ok() {
-                        let mut datagram = Vec::with_capacity(flow_prefix.len() + packet.len());
-                        datagram.extend_from_slice(&flow_prefix);
-                        datagram.extend_from_slice(packet);
-                        match conn.dgram_send(&datagram) {
+                        // Reuse one buffer: allocating per packet adds up at
+                        // line rate and hands the allocator a fresh block for
+                        // every datagram in a bulk transfer.
+                        datagram_buf.clear();
+                        datagram_buf.extend_from_slice(&flow_prefix);
+                        datagram_buf.extend_from_slice(packet);
+                        match conn.dgram_send(&datagram_buf) {
                             Ok(()) => {
                                 stats.packets.fetch_add(1, Ordering::Relaxed);
                                 stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
                                 stats.net_tx_packets.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(quiche::Error::Done) => {}
+                            Err(quiche::Error::Done) => break,
                             Err(e) => {
                                 bail!("datagram send: {e}");
                             }
                         }
                     }
+                    if !readable(config.tun_fd) {
+                        break;
+                    }
                 }
             }
 
             if poll_fds[1].revents & libc::POLLIN != 0 {
-                if let Ok(n) = recv_into(config.udp_fd, &mut in_buf) {
+                // A bulk download delivers a burst of datagrams per wakeup;
+                // handling one per loop iteration leaves the rest queued.
+                for _ in 0..DRAIN_BATCH {
+                    let n = match recv_into(config.udp_fd, &mut in_buf) {
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
                     stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                     let recv_info = quiche::RecvInfo {
                         to: config.local,
                         from: config.peer,
                     };
                     if conn.recv(&mut in_buf[..n], recv_info).is_ok() {
-                        last_rx = Instant::now();
+                        last_rx = boottime();
+                    }
+                    if !readable(config.udp_fd) {
+                        break;
                     }
                 }
             }
@@ -310,8 +364,23 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
             }
         }
 
-        if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-            last_keepalive = Instant::now();
+        let now = boottime();
+        let gap = now.saturating_sub(last_tick);
+        last_tick = now;
+        // quiche's timers use CLOCK_MONOTONIC, which stops while the device
+        // sleeps: on wake the connection still believes it is healthy even
+        // though the server dropped it after IDLE_TIMEOUT_MS. The gap is the
+        // only evidence the device was gone, so hand the path back to the
+        // service for a fresh connection instead of sending into a dead one.
+        if gap > SUSPEND_GAP_THRESHOLD {
+            bail!(
+                "MASQUE path went stale across suspend: {}s gap",
+                gap.as_secs()
+            );
+        }
+
+        if now.saturating_sub(last_keepalive) >= KEEPALIVE_INTERVAL {
+            last_keepalive = now;
             let _ = conn.send_ack_eliciting();
         }
         conn.on_timeout();
@@ -320,7 +389,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         if conn.is_closed() {
             break;
         }
-        if last_rx.elapsed() > LIVENESS_TIMEOUT {
+        if now.saturating_sub(last_rx) > LIVENESS_TIMEOUT {
             bail!(
                 "MASQUE path stalled: no response for {}s",
                 LIVENESS_TIMEOUT.as_secs()
@@ -340,6 +409,10 @@ fn flush(
     loop {
         match conn.send(out) {
             Ok((len, _)) => {
+                // SendInfo.at is a pacing hint, but the CUBIC congestion
+                // controller (our default) returns `now` for it; only BBR2 and
+                // gcongestion pace. Sleeping here would add latency without
+                // changing anything, so the loop stays free to read ACKs.
                 send_to(udp_fd, &out[..len], peer)?;
             }
             Err(quiche::Error::Done) => break,
@@ -347,6 +420,17 @@ fn flush(
         }
     }
     Ok(())
+}
+
+/// Non-blocking "is there more data?" check used to stop a drain batch before
+/// a blocking read would park the loop.
+fn readable(fd: i32) -> bool {
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
 }
 
 fn wait_readable(fd: i32, timeout: Duration) -> bool {

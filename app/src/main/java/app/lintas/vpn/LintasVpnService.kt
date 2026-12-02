@@ -267,6 +267,16 @@ class LintasVpnService : VpnService() {
 
     private fun openTunnelSocket(): DatagramSocket? {
         val socket = runCatching { DatagramSocket() }.getOrNull() ?: return null
+        // Android's default UDP buffers are small; a bulk transfer over a
+        // 1.2 Gbps path overruns them and the kernel drops packets, which
+        // looks like a slow tunnel rather than loss. Ask for the largest
+        // buffer the kernel allows (it silently clamps to net.core.rmem_max).
+        runCatching {
+            socket.receiveBufferSize = UDP_SOCKET_BUFFER_BYTES
+            socket.sendBufferSize = UDP_SOCKET_BUFFER_BYTES
+        }.onFailure { error ->
+            DiagnosticLog.log("SOCKET", "buffer tuning failed error=${error.javaClass.simpleName}")
+        }
         if (!protect(socket)) {
             DiagnosticLog.log("SOCKET", "protect failed")
             socket.close()
@@ -279,7 +289,11 @@ class LintasVpnService : VpnService() {
             DiagnosticLog.log("SOCKET", "bind failed network=$network; using default")
             Log.w(TAG, "bindSocket failed; falling back to default network")
         } else {
-            DiagnosticLog.log("SOCKET", "bound network=$network local=${socket.localAddress.hostAddress}:${socket.localPort}")
+            DiagnosticLog.log(
+                "SOCKET",
+                "bound network=$network local=${socket.localAddress.hostAddress}:${socket.localPort} " +
+                    "rcvBuf=${socket.receiveBufferSize} sndBuf=${socket.sendBufferSize}",
+            )
         }
         return socket
     }
@@ -979,6 +993,9 @@ class LintasVpnService : VpnService() {
             // CONNECT-IP request, so it needs more than one round trip. The
             // WireGuard watchdog stays short to fail fast on a blocked UDP port.
             val handshakeTimeoutTicks = TransportHandshake.timeoutTicks(transport)
+            var lastTxBytes = 0L
+            var lastRxBytes = 0L
+            var lastStatsAt = System.currentTimeMillis()
             if (handshakeDone) {
                 VpnController.connected(transport)
                 disarmConnectWatchdog()
@@ -1053,12 +1070,27 @@ class LintasVpnService : VpnService() {
                         }
                         break
                     }
-                    if (DiagnosticLog.isActive && ticks % 30 == 0) {
-                        DiagnosticLog.log(
-                            "STATS",
-                            "transport=$transport packets=${stats[0]} tx=${stats.getOrElse(1) { 0L }} " +
-                                "rx=${stats.getOrElse(4) { 0L }} netRx=${stats.getOrElse(2) { 0L }}",
-                        )
+                    if (DiagnosticLog.isActive) {
+                        // Log throughput, not just cumulative counters: the
+                        // complaint is "slow", and byte deltas over a fixed
+                        // interval are what makes that measurable.
+                        val now = System.currentTimeMillis()
+                        val elapsedMs = now - lastStatsAt
+                        if (elapsedMs >= STATS_RATE_INTERVAL_MS) {
+                            val txNow = stats.getOrElse(1) { 0L }
+                            val rxNow = stats.getOrElse(4) { 0L }
+                            val txRate = (txNow - lastTxBytes) * 1000L / elapsedMs
+                            val rxRate = (rxNow - lastRxBytes) * 1000L / elapsedMs
+                            DiagnosticLog.log(
+                                "STATS",
+                                "transport=$transport txRate=${txRate}B/s rxRate=${rxRate}B/s " +
+                                    "packets=${stats[0]} tx=$txNow rx=$rxNow " +
+                                    "netRx=${stats.getOrElse(2) { 0L }}",
+                            )
+                            lastTxBytes = txNow
+                            lastRxBytes = rxNow
+                            lastStatsAt = now
+                        }
                     }
                 }
                 ticks += 1
@@ -1399,6 +1431,10 @@ class LintasVpnService : VpnService() {
         private const val CONNECT_WATCHDOG_MS = 60_000L
         private const val PROBE_TIMEOUT_MS = 3500
         private const val SYSTEM_DNS_PROBE_TIMEOUT_MS = 6_000L
+        private const val STATS_RATE_INTERVAL_MS = 10_000L
+        // 4 MB is far above Android's default (~64 KB) and below most kernels'
+        // rmem_max, so the kernel clamps instead of failing the call.
+        private const val UDP_SOCKET_BUFFER_BYTES = 4 * 1024 * 1024
         private const val MAX_DNS_RESPONSE = 1500
         private const val NO_NETWORK_MESSAGE =
             "Tidak ada koneksi internet. Sambungkan Wi-Fi atau data seluler lalu coba lagi."
