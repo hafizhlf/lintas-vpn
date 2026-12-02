@@ -16,6 +16,7 @@ object VpnPreferences {
     private const val PREFS = "lintas_settings"
     private const val KEY_PROTOCOL = "vpn_protocol"
     private const val KEY_EXCLUDED_APPS = "split_tunnel_excluded_apps"
+    private const val KEY_DNS_RESOLVER = "dns_resolver"
 
     fun loadProtocol(context: Context): VpnProtocol {
         val value = prefs(context).getString(KEY_PROTOCOL, null)
@@ -26,6 +27,19 @@ object VpnPreferences {
         prefs(context).edit()
             .putString(KEY_PROTOCOL, protocol.wireValue)
             .apply()
+    }
+
+    fun loadDnsResolver(context: Context): String =
+        resolveStoredDns(prefs(context).getString(KEY_DNS_RESOLVER, null))
+
+    fun saveDnsResolver(context: Context, address: String) {
+        prefs(context).edit()
+            .putString(KEY_DNS_RESOLVER, DnsResolver.normalize(address))
+            .apply()
+    }
+
+    fun resetDnsResolver(context: Context) {
+        prefs(context).edit().remove(KEY_DNS_RESOLVER).apply()
     }
 
     fun loadExcludedApps(context: Context): Set<String> =
@@ -39,4 +53,16 @@ object VpnPreferences {
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+}
+
+/**
+ * The resolver to actually use, given whatever was stored.
+ *
+ * A value written by an older build, or one that was edited by hand, must not
+ * leave the tunnel without a working resolver: anything that fails validation
+ * is replaced by the default rather than surfaced as a failure later.
+ */
+internal fun resolveStoredDns(stored: String?): String {
+    val text = DnsResolver.normalize(stored.orEmpty())
+    return if (DnsResolver.isValidAddress(text)) text else DnsResolver.DEFAULT_ADDRESS
 }
