@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.20 - 2026-12-02
+
+- Check for updates on the underlying network instead of through the tunnel.
+  GitHub rate limits anonymous requests to 60 per hour **per source IP**, and
+  WARP egress is shared by many users, so a check could be answered with
+  HTTP 429 even though this device sent one request. The dialog then reported
+  "Batas pemeriksaan GitHub tercapai" with a reset time, and a manual retry
+  failed the same way until GitHub's window rolled over or the tunnel was
+  turned off. This also brings the update check in line with the existing rule
+  that WARP API traffic never travels through the tunnel.
+- A check now also works while the tunnel is broken or Private DNS is strict,
+  which is when an update is most likely to be needed.
+- The network pick never falls back to the VPN: a validated non-VPN network is
+  preferred, then an unvalidated one, and only if neither exists does the check
+  use the default route.
+
 ## 1.0.19 - 2026-12-02
 
 - Make the data path carry more than one packet per wakeup. Both transports

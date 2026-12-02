@@ -64,7 +64,7 @@ object UpdateController {
         scope.launch {
             UpdateStore.setLastAttemptAt(app, System.currentTimeMillis())
             try {
-                when (val result = UpdateApi.fetchLatest(BuildConfig.VERSION_NAME)) {
+                when (val result = UpdateApi.fetchLatest(app, BuildConfig.VERSION_NAME)) {
                     is ReleaseParseResult.Newer -> {
                         val now = System.currentTimeMillis()
                         val applied = applyCheckResult(token) {

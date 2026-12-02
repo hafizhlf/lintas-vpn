@@ -1,11 +1,16 @@
 package app.lintas.update
 
+import android.content.Context
+import android.net.Network
+import app.lintas.vpn.DiagnosticLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 
 data class LatestRelease(
@@ -53,10 +58,23 @@ object UpdateApi {
     private const val REPO = "hafizhlf/lintas-vpn"
     const val RELEASE_URL = "https://api.github.com/repos/$REPO/releases/latest"
 
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .build()
+    private const val CONNECT_TIMEOUT_SECONDS = 15L
+    private const val READ_TIMEOUT_SECONDS = 30L
+
+    private fun client(network: Network?): OkHttpClient {
+        val builder = OkHttpClient.Builder()
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        if (network == null) return builder.build()
+        return builder
+            .socketFactory(UpdateNetwork.socketFactory(network))
+            .dns(object : Dns {
+                override fun lookup(hostname: String): List<InetAddress> = runCatching {
+                    network.getAllByName(hostname).toList()
+                }.getOrElse { Dns.SYSTEM.lookup(hostname) }
+            })
+            .build()
+    }
 
     fun releasePageUrl(tag: String): String =
         "https://github.com/$REPO/releases/tag/$tag"
@@ -86,15 +104,24 @@ object UpdateApi {
         )
     }
 
-    suspend fun fetchLatest(currentVersion: String): ReleaseParseResult = withContext(Dispatchers.IO) {
+    suspend fun fetchLatest(
+        context: Context,
+        currentVersion: String,
+    ): ReleaseParseResult = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(RELEASE_URL)
             .header("Accept", "application/vnd.github+json")
             .header("User-Agent", "Lintas/$currentVersion (Android)")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .build()
+        // Leave on the underlying network, never through the tunnel: GitHub
+        // rate limits anonymous requests per source IP and WARP egress is
+        // shared, so a check through the tunnel can be refused with 429 while
+        // this device sent one request.
+        val network = runCatching { UpdateNetwork.underlying(context) }.getOrNull()
+        DiagnosticLog.log("UPDATE", "check via ${network?.toString() ?: "default route"}")
         try {
-            httpClient.newCall(request).execute().use { response ->
+            client(network).newCall(request).execute().use { response ->
                 val rateLimit = rateLimitInfo(
                     code = response.code,
                     remaining = response.header("X-RateLimit-Remaining"),
