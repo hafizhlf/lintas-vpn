@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.0.21 - 2026-12-02
+
+- Choose the DNS resolver the tunnel uses, from **Dokumen → Preferensi → DNS**.
+  Pick Cloudflare, Cloudflare Family, AdGuard, or Quad9, or enter any public
+  IPv4 resolver such as NextDNS. A filtering resolver blocks ads and trackers
+  for every app without leaving the tunnel, so no DoH or DoT client is needed.
+- The setting applies to the next connection; the row says so while a session
+  is running, matching Protokol.
+- Private and loopback addresses are rejected. WARP is a full tunnel, so a
+  resolver on the home network (Pi-hole, AdGuard Home) would be sent into the
+  tunnel and never answer; the dialog explains this instead of failing silently.
+- The Cloudflare IPv6 server is left out when a custom resolver is chosen.
+  Keeping it would let queries fall through to an unfiltered resolver and
+  quietly bypass the one the user picked.
+- The dialog warns when strict Private DNS is active. Since Android 10 that
+  resolver takes precedence over the VPN's DNS servers, so the setting would
+  otherwise appear to do nothing.
+- The Rute page now shows the resolver actually stored instead of a hardcoded
+  `1.1.1.1`, and the diagnostics log records `tunnel resolver=` on connect.
+
 ## 1.0.20 - 2026-12-02
 
 - Check for updates on the underlying network instead of through the tunnel.
