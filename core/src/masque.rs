@@ -72,6 +72,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     let mut out = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut in_buf = vec![0u8; UDP_BUFFER];
     let mut tun_buf = vec![0u8; TUN_BUFFER];
+    let mut dgram_buf = vec![0u8; UDP_BUFFER];
 
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     flush(&mut conn, config.udp_fd, config.peer, &mut out)?;
@@ -255,7 +256,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                         let mut datagram = Vec::with_capacity(flow_prefix.len() + packet.len());
                         datagram.extend_from_slice(&flow_prefix);
                         datagram.extend_from_slice(packet);
-                        match conn.dgram_send_vec(datagram) {
+                        match conn.dgram_send(&datagram) {
                             Ok(()) => {
                                 stats.packets.fetch_add(1, Ordering::Relaxed);
                                 stats.bytes.fetch_add(n as u64, Ordering::Relaxed);
@@ -293,9 +294,11 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         }
 
         loop {
-            match conn.dgram_recv_vec() {
-                Ok(datagram) => {
-                    if let Some(packet) = parse_datagram(&datagram, flow_id) {
+            // quiche 0.30 dropped dgram_recv_vec; read into a reused buffer.
+            match conn.dgram_recv(&mut dgram_buf) {
+                Ok(len) => {
+                    let datagram = &dgram_buf[..len];
+                    if let Some(packet) = parse_datagram(datagram, flow_id) {
                         if validate_incoming(packet).is_ok() {
                             stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                             write_tun(config.tun_fd, packet, &stats);

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.18 - 2026-12-02
+
+- Update quiche from 0.22.0 to 0.30.1, the current release.
+  - quiche 0.30 dropped the built-in `boringssl-vendored` feature and builds
+    BoringSSL through the `boring` crate instead, so the dependency is now
+    `quiche = { version = "0.30", default-features = false, features =
+    ["boringssl-boring-crate"] }`.
+  - `Connection::dgram_send_vec` and `dgram_recv_vec` are gone. Sending uses
+    `dgram_send`, and receiving copies into a reused buffer through
+    `dgram_recv`.
+  - MASQUE handshake, CONNECT-IP, datagrams, keepalive, and liveness checks are
+    otherwise unchanged.
+- Bundle `libc++_shared.so` for both ABIs. `boring-sys` pins
+  `CMAKE_ANDROID_STL_TYPE=c++_shared` on Android, so the new BoringSSL links
+  against the shared C++ runtime. Without it the APK failed to load
+  `liblintas_core.so` on the device.
+
 ## 1.0.17 - 2026-12-02
 
 - Report the underlying network to Android with `setUnderlyingNetworks`, on

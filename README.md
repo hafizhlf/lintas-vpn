@@ -102,7 +102,7 @@ A WARP+ license key is optional.
 Verify the download with the `SHA256SUMS` asset from the same release:
 
 ```bash
-sha256sum lintas-1.0.17.apk
+sha256sum lintas-1.0.18.apk
 ```
 
 ### Update checks
@@ -135,6 +135,13 @@ export ANDROID_NDK_HOME=/path/to/android-ndk-r27
 cd core
 cargo ndk -t arm64-v8a -t x86_64 -P 29 \
   -o ../app/src/main/jniLibs build --release
+
+# BoringSSL from the `boring` crate links against the shared C++ runtime, so
+# ship the NDK's copy next to the core libraries or the app fails to load them.
+cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+  ../app/src/main/jniLibs/arm64-v8a/
+cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so" \
+  ../app/src/main/jniLibs/x86_64/
 ```
 
 ### APK
