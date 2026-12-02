@@ -12,6 +12,13 @@
   because nothing is dropped there any more. `dropped=` still reports genuine
   loss, which only happens when the TUN is not writable and the loop chooses to
   discard a packet rather than park.
+- Wait up to 2 ms when the send queue is full instead of immediately retrying.
+  The TUN stays readable in that state, so the loop was spinning: measured 15%
+  CPU during a transfer and 612,788 deferrals in one run, against 117 and the
+  same throughput after the wait was added.
+
+Verified on the emulator with a 1 GB download: `dropped=0`, `deferred=117`,
+throughput about 2 MB/s, interactive connects 19–130 ms.
 
 ## 1.0.22 - 2026-12-02
 

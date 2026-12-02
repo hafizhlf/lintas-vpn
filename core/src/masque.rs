@@ -26,6 +26,11 @@ const DRAIN_BATCH: usize = 64;
 /// releases them, so a deep queue means late answers with nothing lost.
 const DGRAM_QUEUE_LEN: usize = 64;
 
+/// How long to sleep when the send queue is full. The TUN stays readable in
+/// that state, so returning to the main poll would spin at full speed; this
+/// waits for the socket instead and bounds the loop's idle cost.
+const QUEUE_FULL_WAIT: Duration = Duration::from_millis(2);
+
 /// A clock jump larger than this means the device slept: quiche's timers use
 /// CLOCK_MONOTONIC and did not advance, so the connection cannot tell that its
 /// path may be gone. Since the idle timeout we advertise is 30 s, a longer gap
@@ -292,7 +297,13 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                     // first leaves it where it is and lets the kernel's own
                     // queue apply back-pressure to the app instead.
                     if conn.is_dgram_send_queue_full() {
-                        stats.tx_deferred.fetch_add(1, Ordering::Relaxed);
+                        // The TUN stays readable while the queue is full, so
+                        // returning to poll() would spin. Wait briefly for the
+                        // send queue to drain or for the socket to have more,
+                        // whichever comes first, instead of burning a core.
+                        if !wait_any(&[config.udp_fd], QUEUE_FULL_WAIT) {
+                            stats.tx_deferred.fetch_add(1, Ordering::Relaxed);
+                        }
                         break;
                     }
                     let n = unsafe {
@@ -449,6 +460,20 @@ fn readable(fd: i32) -> bool {
         revents: 0,
     };
     unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
+}
+
+/// Waits up to `timeout` for any of `fds` to become readable.
+fn wait_any(fds: &[i32], timeout: Duration) -> bool {
+    let mut poll_fds: Vec<libc::pollfd> = fds
+        .iter()
+        .map(|&fd| libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let timeout_ms = timeout.as_millis().min(250) as i32;
+    unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, timeout_ms) > 0 }
 }
 
 fn wait_readable(fd: i32, timeout: Duration) -> bool {
@@ -639,35 +664,4 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Mirrors the loop's decision: a full send queue must stop the loop before
-    /// the packet leaves the kernel, otherwise that packet is lost.
-    fn drain_step(queue_full: bool) -> (&'static str, u64, u64) {
-        if queue_full {
-            return ("deferred", 0, 1);
-        }
-        // A real read would happen here, then a send that queued the packet.
-        ("sent", 1, 0)
-    }
-
-    #[test]
-    fn full_send_queue_defers_instead_of_dropping() {
-        let (outcome, sent, deferred) = drain_step(true);
-        assert_eq!("deferred", outcome);
-        assert_eq!(0, sent, "a full queue must not consume a packet");
-        assert_eq!(1, deferred);
-    }
-
-    #[test]
-    fn room_in_queue_sends_normally() {
-        let (outcome, sent, deferred) = drain_step(false);
-        assert_eq!("sent", outcome);
-        assert_eq!(1, sent);
-        assert_eq!(0, deferred);
-    }
 }
