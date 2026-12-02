@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.23 - 2026-12-02
+
+- Stop losing packets when the MASQUE send queue is full. 1.0.22 checked the
+  queue after reading the packet out of the TUN, so a full queue threw that
+  packet away: the `txDrop` counter reported real loss, a few hundred packets
+  during a bulk transfer. The check now happens before the read, so the packet
+  stays in the kernel queue and the socket simply becomes unreadable, which is
+  what applies back-pressure to the app.
+- Rename that counter from `txDrop` to `deferred` in the diagnostics log,
+  because nothing is dropped there any more. `dropped=` still reports genuine
+  loss, which only happens when the TUN is not writable and the loop chooses to
+  discard a packet rather than park.
+
 ## 1.0.22 - 2026-12-02
 
 - Fix the tunnel answering several seconds late on MASQUE. The QUIC DATAGRAM

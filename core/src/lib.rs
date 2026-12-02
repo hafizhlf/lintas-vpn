@@ -71,14 +71,13 @@ pub(crate) struct Stats {
     pub(crate) rx_bytes: AtomicU64,
     pub(crate) net_rx_packets: AtomicU64,
     pub(crate) net_tx_packets: AtomicU64,
-    /// Packets thrown away because the TUN queue was full. A non-zero value
-    /// means the app side is not draining fast enough and the loop chose to
-    /// lose a packet rather than freeze the transport.
+    /// Packets thrown away because the TUN was not writable when the transport
+    /// had one ready. This is real loss, chosen over parking the loop.
     pub(crate) dropped_rx: AtomicU64,
-    /// Packets the transport refused to queue because its own send queue was
-    /// full. Non-zero means the loop is pulling from the TUN faster than the
-    /// network can carry it.
-    pub(crate) dropped_tx: AtomicU64,
+    /// Times the loop stopped reading the TUN because the QUIC send queue was
+    /// full. No packet is lost here: it stays in the kernel queue and the
+    /// socket becomes unreadable, which is what applies back-pressure.
+    pub(crate) tx_deferred: AtomicU64,
     /// Highest packet count seen arriving on the tunnel socket in one loop
     /// iteration. A large value means the socket buffer is acting as a queue,
     /// which is what makes latency grow under load.
@@ -98,7 +97,7 @@ impl Stats {
             net_rx_packets: AtomicU64::new(0),
             net_tx_packets: AtomicU64::new(0),
             dropped_rx: AtomicU64::new(0),
-            dropped_tx: AtomicU64::new(0),
+            tx_deferred: AtomicU64::new(0),
             net_rx_burst: AtomicU64::new(0),
             established: AtomicBool::new(false),
         }
@@ -788,7 +787,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
     _class: JClass,
     handle: jlong,
 ) -> jlongArray {
-    let (packets, tx_bytes, rx_bytes, net_rx, net_tx, established, dropped, burst, dropped_tx) =
+    let (packets, tx_bytes, rx_bytes, net_rx, net_tx, established, dropped, burst, tx_deferred) =
         if handle == 0 {
             (0, 0, 0, 0, 0, false, 0, 0, 0)
         } else {
@@ -802,7 +801,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 state.stats.established.load(Ordering::Relaxed),
                 state.stats.dropped_rx.load(Ordering::Relaxed),
                 state.stats.net_rx_burst.load(Ordering::Relaxed),
-                state.stats.dropped_tx.load(Ordering::Relaxed),
+                state.stats.tx_deferred.load(Ordering::Relaxed),
             )
         };
 
@@ -817,7 +816,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 established as jlong,
                 dropped as jlong,
                 burst as jlong,
-                dropped_tx as jlong,
+                tx_deferred as jlong,
             ];
             if env.set_long_array_region(&array, 0, &values).is_err() {
                 return std::ptr::null_mut();

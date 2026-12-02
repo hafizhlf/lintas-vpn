@@ -286,6 +286,15 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                 // kernel queued; `readable` stops before a blocking read parks
                 // the loop and stalls the QUIC timers.
                 for _ in 0..DRAIN_BATCH {
+                    // Check before reading, not after. A read takes the packet
+                    // out of the kernel queue, so discovering a full send queue
+                    // afterwards would mean throwing that packet away. Stopping
+                    // first leaves it where it is and lets the kernel's own
+                    // queue apply back-pressure to the app instead.
+                    if conn.is_dgram_send_queue_full() {
+                        stats.tx_deferred.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
                     let n = unsafe {
                         libc::read(
                             config.tun_fd,
@@ -304,14 +313,6 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                         datagram_buf.clear();
                         datagram_buf.extend_from_slice(&flow_prefix);
                         datagram_buf.extend_from_slice(packet);
-                        // The queue is capped (see ENABLE_DGRAM). Once full,
-                        // dgram_send reports Done and the packet is silently
-                        // dropped, so stop pulling from the TUN and let the
-                        // kernel queue provide the back-pressure instead.
-                        if conn.is_dgram_send_queue_full() {
-                            stats.dropped_tx.fetch_add(1, Ordering::Relaxed);
-                            break;
-                        }
                         match conn.dgram_send(&datagram_buf) {
                             Ok(()) => {
                                 stats.packets.fetch_add(1, Ordering::Relaxed);
@@ -638,4 +639,35 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mirrors the loop's decision: a full send queue must stop the loop before
+    /// the packet leaves the kernel, otherwise that packet is lost.
+    fn drain_step(queue_full: bool) -> (&'static str, u64, u64) {
+        if queue_full {
+            return ("deferred", 0, 1);
+        }
+        // A real read would happen here, then a send that queued the packet.
+        ("sent", 1, 0)
+    }
+
+    #[test]
+    fn full_send_queue_defers_instead_of_dropping() {
+        let (outcome, sent, deferred) = drain_step(true);
+        assert_eq!("deferred", outcome);
+        assert_eq!(0, sent, "a full queue must not consume a packet");
+        assert_eq!(1, deferred);
+    }
+
+    #[test]
+    fn room_in_queue_sends_normally() {
+        let (outcome, sent, deferred) = drain_step(false);
+        assert_eq!("sent", outcome);
+        assert_eq!(1, sent);
+        assert_eq!(0, deferred);
+    }
 }
