@@ -111,6 +111,7 @@ import app.lintas.update.UpdateController
 import app.lintas.update.UpdateState
 import app.lintas.update.UpdateStatus
 import app.lintas.vpn.DiagnosticLog
+import app.lintas.vpn.DnsResolver
 import app.lintas.vpn.ProbeState
 import app.lintas.vpn.ProbeStatus
 import app.lintas.vpn.TunnelState
@@ -161,6 +162,7 @@ fun LintasApp(
         .getOrDefault(VpnProtocol.WIREGUARD)
 
     var showSplitTunnel by rememberSaveable { mutableStateOf(false) }
+    var showDnsResolver by rememberSaveable { mutableStateOf(false) }
     var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
     var showDisconnect by rememberSaveable { mutableStateOf(false) }
     var showWarpPlus by rememberSaveable { mutableStateOf(false) }
@@ -170,6 +172,9 @@ fun LintasApp(
 
     var excludedApps by remember {
         mutableStateOf(VpnPreferences.loadExcludedApps(context))
+    }
+    var dnsResolver by remember {
+        mutableStateOf(VpnPreferences.loadDnsResolver(context))
     }
     val connected = tunnel.status == TunnelStatus.CONNECTED
     val nowMillis = rememberNow(connected || tunnel.holding)
@@ -298,6 +303,8 @@ fun LintasApp(
                         splitTunnelActive = tunnel.status == TunnelStatus.CONNECTED ||
                             tunnel.status == TunnelStatus.CONNECTING,
                         onOpenSplitTunnel = { showSplitTunnel = true },
+                        dnsResolver = dnsResolver,
+                        onOpenDnsResolver = { showDnsResolver = true },
                         diagnosticsEnabled = diagnosticsEnabled,
                         onDiagnosticsToggle = { enabled ->
                             DiagnosticLog.setEnabled(context, enabled)
@@ -370,6 +377,24 @@ fun LintasApp(
                 },
             )
         }
+    }
+
+    if (showDnsResolver) {
+        DnsResolverDialog(
+            current = dnsResolver,
+            privateDnsStrict = privateDnsStrictHost(),
+            onSave = { address ->
+                if (address == null) {
+                    VpnPreferences.resetDnsResolver(context)
+                    dnsResolver = DnsResolver.DEFAULT_ADDRESS
+                } else {
+                    VpnPreferences.saveDnsResolver(context, address)
+                    dnsResolver = address
+                }
+                showDnsResolver = false
+            },
+            onDismiss = { showDnsResolver = false },
+        )
     }
 
     if (showUpdateDialog) {
@@ -1584,7 +1609,7 @@ private fun RouteScreen(
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
             DetailRow("Alamat WARP", warpAddress)
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
-            DetailRow("DNS", "1.1.1.1 · tunnel")
+            DetailRow("DNS", VpnPreferences.loadDnsResolver(LocalContext.current) + " · tunnel")
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
             DetailRow("Private DNS", privateDnsLabel())
         }
@@ -2237,6 +2262,8 @@ private fun DocumentsScreen(
     splitTunnelCount: Int,
     splitTunnelActive: Boolean,
     onOpenSplitTunnel: () -> Unit,
+    dnsResolver: String,
+    onOpenDnsResolver: () -> Unit,
     diagnosticsEnabled: Boolean,
     onDiagnosticsToggle: (Boolean) -> Unit,
 ) {
@@ -2418,6 +2445,31 @@ private fun DocumentsScreen(
                             splitTunnelCount == 1 -> "1 aplikasi"
                             else -> "$splitTunnelCount aplikasi"
                         } + if (splitTunnelActive && splitTunnelCount > 0) " · sambung ulang" else "",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+                        color = PaperMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "›",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+                        color = PaperFaint,
+                    )
+                },
+            )
+            HorizontalDivider(color = PaperLine.copy(alpha = 0.65f), thickness = 1.dp)
+            PreferenceRow(
+                title = "DNS",
+                subtitle = "Resolver yang memblokir iklan dan pelacak.",
+                onClick = onOpenDnsResolver,
+                trailing = {
+                    Text(
+                        if (dnsResolver == DnsResolver.DEFAULT_ADDRESS) {
+                            "Default"
+                        } else {
+                            dnsResolver
+                        } + if (splitTunnelActive) " · sambung ulang" else "",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                         color = PaperMuted,
                         maxLines = 1,
@@ -3319,4 +3371,24 @@ private fun privateDnsLabel(): String {
         "opportunistic" -> "Otomatis"
         else -> "Nonaktif"
     }
+}
+
+/**
+ * True when Android is pinned to a strict Private DNS provider. Since Android 10
+ * that resolver wins over the VPN's own DNS servers, so the DNS setting has no
+ * effect and the dialog says so instead of leaving the user guessing.
+ */
+@Composable
+private fun privateDnsStrictHost(): Boolean {
+    val context = LocalContext.current
+    val mode = android.provider.Settings.Global.getString(
+        context.contentResolver,
+        "private_dns_mode",
+    ) ?: return false
+    if (mode != "hostname") return false
+    val host = android.provider.Settings.Global.getString(
+        context.contentResolver,
+        "private_dns_specifier",
+    )
+    return !host.isNullOrBlank()
 }
