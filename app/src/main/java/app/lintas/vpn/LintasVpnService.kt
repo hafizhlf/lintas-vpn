@@ -881,7 +881,6 @@ class LintasVpnService : VpnService() {
             .setMtu(1280)
             .addAddress(ipv4, 32)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("1.1.1.1")
             .setBlocking(true)
             // Android marks VPNs from Q+ targets as metered by default, which
             // makes apps defer large transfers even on unmetered Wi-Fi. Match
@@ -890,8 +889,13 @@ class LintasVpnService : VpnService() {
         if (ipv6.isNotBlank()) {
             builder.addAddress(ipv6, 128)
             builder.addRoute("::", 0)
-            builder.addDnsServer("2606:4700:4700::1111")
         }
+        // The resolver the user picked, which may filter ads and trackers. A
+        // custom one is registered alone: leaving Cloudflare's IPv6 server in
+        // place would let queries fall through to it and bypass the filtering.
+        val dnsAddress = VpnPreferences.loadDnsResolver(this)
+        DnsResolver.tunServers(dnsAddress, includeIpv6 = ipv6.isNotBlank())
+            .forEach { builder.addDnsServer(it) }
         applySplitTunnel(builder)
         val established = builder.establish()
         if (established != null) {
@@ -900,6 +904,9 @@ class LintasVpnService : VpnService() {
             // the old Wi-Fi, so Private DNS validation fails and every lookup
             // goes to a resolver that is no longer reachable.
             syncUnderlyingNetworks()
+            // Recorded so a "the filter does not work" report can be checked
+            // against the resolver the tunnel actually got.
+            DiagnosticLog.log("DNS", "tunnel resolver=$dnsAddress")
             if (privateDnsStrictHost() != null) {
                 DiagnosticLog.log(
                     "DNS",
