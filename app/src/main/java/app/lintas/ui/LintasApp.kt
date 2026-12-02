@@ -1584,10 +1584,13 @@ private fun RouteScreen(
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
             DetailRow("Alamat WARP", warpAddress)
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
-            DetailRow("DNS", "1.1.1.1")
+            DetailRow("DNS", "1.1.1.1 · tunnel")
+            HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
+            DetailRow("Private DNS", privateDnsLabel())
         }
         Text(
-            "Pemilihan gerbang manual belum tersedia. Rute mengikuti jaringan Cloudflare yang aktif.",
+            "Jika Private DNS di ponsel aktif (khususnya mode hostname), Android memakai resolver itu " +
+                "lewat tunnel. Bila resolver tidak terjangkau, nama domain gagal walau tunnel tetap aktif.",
             style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp, lineHeight = 15.sp),
             color = PaperMuted,
             modifier = Modifier.padding(top = 8.dp),
@@ -1861,14 +1864,13 @@ private fun ProbeFeedback(probe: ProbeState) {
         Text(
             text = when {
                 running -> "MENGUJI DNS 1.1.1.1 LEWAT TUNNEL…"
-                success -> "KONEKSI OK · ${probe.latencyMs ?: 0} ms · DNS 1.1.1.1"
+                success -> "KONEKSI OK · ${probe.latencyMs ?: 0} ms · DNS 1.1.1.1 + sistem"
                 else -> probe.message ?: "Uji koneksi gagal"
             },
             style = MaterialTheme.typography.labelSmall.copy(
                 fontSize = 8.sp,
                 lineHeight = 11.sp,
-            ),
-            color = color,
+            ),            color = color,
         )
     }
 }
@@ -3299,4 +3301,22 @@ private fun endpointLabel(
             }
         }
     } ?: "Belum tersedia"
+}
+
+@Composable
+private fun privateDnsLabel(): String {
+    val context = LocalContext.current
+    val mode = android.provider.Settings.Global.getString(
+        context.contentResolver,
+        "private_dns_mode",
+    )
+    val host = android.provider.Settings.Global.getString(
+        context.contentResolver,
+        "private_dns_specifier",
+    )
+    return when (mode) {
+        "hostname" -> host?.takeIf { it.isNotBlank() } ?: "Hostname"
+        "opportunistic" -> "Otomatis"
+        else -> "Nonaktif"
+    }
 }

@@ -7,8 +7,10 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Network
 import android.net.VpnService
 import android.os.Build
+import android.provider.Settings as AndroidSettings
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.Base64
@@ -33,6 +35,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -532,9 +536,14 @@ class LintasVpnService : VpnService() {
     }
 
     private fun onUnderlyingNetworksChanged() {
-        if (!tunnelRequested || transportTransition) return
-        val snapshot = networkMonitor?.snapshot() ?: return
+        if (!tunnelRequested) return
+        // Underlying-network reporting must happen even mid-transition: Android
+        // uses it for Private DNS validation, and a stale value is what makes
+        // apps claim "no internet" after a handover.
+        syncUnderlyingNetworks()
         WarpApiClient.network = networkMonitor?.selectedNetwork()
+        if (transportTransition) return
+        val snapshot = networkMonitor?.snapshot() ?: return
         if (initialConnect) {
             lastNetworkSnapshot = snapshot
             return
@@ -870,7 +879,59 @@ class LintasVpnService : VpnService() {
             builder.addDnsServer("2606:4700:4700::1111")
         }
         applySplitTunnel(builder)
-        return builder.establish()
+        val established = builder.establish()
+        if (established != null) {
+            // Tell Android which network actually carries the tunnel. Without
+            // this, after a handover the system still believes the VPN rides on
+            // the old Wi-Fi, so Private DNS validation fails and every lookup
+            // goes to a resolver that is no longer reachable.
+            syncUnderlyingNetworks()
+            if (privateDnsStrictHost() != null) {
+                DiagnosticLog.log(
+                    "DNS",
+                    "strict private dns active host=${privateDnsStrictHost()}; " +
+                        "system lookups use the platform resolver inside the tunnel",
+                )
+            }
+        }
+        return established
+    }
+
+    /**
+     * Reports the underlying (non-VPN) network to the platform whenever it
+     * changes. Android needs this for Private DNS validation and for the
+     * "no internet" heuristics that apps use.
+     */
+    private fun syncUnderlyingNetworks() {
+        val network: Network? = networkMonitor?.selectedNetwork()
+        runCatching { setUnderlyingNetworks(network?.let { arrayOf(it) }) }
+            .onSuccess {
+                DiagnosticLog.log(
+                    "NET",
+                    "underlying ${network?.toString() ?: "default"}",
+                )
+            }
+            .onFailure { error ->
+                DiagnosticLog.log(
+                    "NET",
+                    "underlying update failed error=${error.javaClass.simpleName}",
+                )
+            }
+    }
+
+    /**
+     * Returns the Private DNS hostname when the user set a strict provider.
+     * Strict mode has no cleartext fallback: if the DoT resolver cannot be
+     * reached through the tunnel, every lookup fails until validation passes.
+     */
+    private fun privateDnsStrictHost(): String? {
+        val mode = runCatching {
+            AndroidSettings.Global.getString(contentResolver, "private_dns_mode")
+        }.getOrNull()
+        if (mode != "hostname") return null
+        return runCatching {
+            AndroidSettings.Global.getString(contentResolver, "private_dns_specifier")
+        }.getOrNull()?.takeIf { it.isNotBlank() }
     }
 
     private fun applySplitTunnel(builder: Builder) {
@@ -966,6 +1027,7 @@ class LintasVpnService : VpnService() {
                             masqueAttempt = 0
                         }
                         DiagnosticLog.log("TRANSPORT", "handshake complete transport=$transport")
+                        syncUnderlyingNetworks()
                         VpnController.connected(transport)
                         disarmConnectWatchdog()
                         updateNotification(getString(R.string.vpn_notification_text))
@@ -1036,6 +1098,14 @@ class LintasVpnService : VpnService() {
             runCatching { probeDns() }
                 .onSuccess {
                     val latency = (System.nanoTime() - started) / 1_000_000L
+                    if (!systemDnsResolves()) {
+                        DiagnosticLog.log(
+                            "PROBE",
+                            "system dns failed privateDns=${privateDnsStrictHost() ?: "off"}",
+                        )
+                        VpnController.probeFailure(systemDnsFailureMessage())
+                        return@launch
+                    }
                     DiagnosticLog.log("PROBE", "success latencyMs=$latency")
                     VpnController.probeSuccess(latency)
                 }
@@ -1070,6 +1140,31 @@ class LintasVpnService : VpnService() {
             if (response.length < 12 || buffer[0] != query[0] || buffer[1] != query[1]) {
                 error("Balasan DNS tidak valid")
             }
+        }
+    }
+
+    /**
+     * Resolves a name the way apps do, through the system resolver. This is the
+     * path Private DNS takes, so it catches the case where the tunnel forwards
+     * packets fine but the strict DoT resolver is unreachable.
+     */
+    private suspend fun systemDnsResolves(): Boolean {
+        return withTimeoutOrNull(SYSTEM_DNS_PROBE_TIMEOUT_MS) {
+            withContext(Dispatchers.IO) {
+                runCatching {
+                    InetAddress.getAllByName("cloudflare.com").isNotEmpty()
+                }.getOrDefault(false)
+            }
+        } ?: false
+    }
+
+    private fun systemDnsFailureMessage(): String {
+        val host = privateDnsStrictHost()
+        return if (host != null) {
+            "DNS sistem gagal (Private DNS: $host). Tunnel aktif, tapi resolusi nama tidak jalan. " +
+                "Set Private DNS ke Otomatis atau nonaktifkan sementara."
+        } else {
+            "DNS sistem gagal. Tunnel aktif, tapi resolusi nama tidak jalan."
         }
     }
 
@@ -1303,6 +1398,7 @@ class LintasVpnService : VpnService() {
         private val HOLD_BACKOFF_MS = longArrayOf(5_000L, 10_000L, 20_000L, 30_000L)
         private const val CONNECT_WATCHDOG_MS = 60_000L
         private const val PROBE_TIMEOUT_MS = 3500
+        private const val SYSTEM_DNS_PROBE_TIMEOUT_MS = 6_000L
         private const val MAX_DNS_RESPONSE = 1500
         private const val NO_NETWORK_MESSAGE =
             "Tidak ada koneksi internet. Sambungkan Wi-Fi atau data seluler lalu coba lagi."

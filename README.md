@@ -54,6 +54,9 @@ Cloudflare without a relay or account server.
   during the hold, which is the point of not dropping the VPN.
 - Resolves endpoint hosts and calls the WARP API over the underlying network, so
   a dead tunnel cannot block its own recovery.
+- Reports the underlying network to Android on every change, so Private DNS
+  validation and the system's "has internet" checks follow a handover instead
+  of pointing at the network that just went away.
 - Keeps the TUN interface up during a handover, so existing TCP sessions are
   not torn down.
 - MASQUE keepalive and idle-timeout recovery.
@@ -99,7 +102,7 @@ A WARP+ license key is optional.
 Verify the download with the `SHA256SUMS` asset from the same release:
 
 ```bash
-sha256sum lintas-1.0.16.apk
+sha256sum lintas-1.0.17.apk
 ```
 
 ### Update checks

@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.17 - 2026-12-02
+
+- Report the underlying network to Android with `setUnderlyingNetworks`, on
+  every network change and again after a handshake. Lintas never called this,
+  so after a Wi-Fi to cellular handover the system still believed the VPN rode
+  on the old Wi-Fi. Private DNS validation then failed and name resolution
+  stopped even though the tunnel carried packets.
+- Make **Uji koneksi** resolve a name through the system resolver as well as
+  querying 1.1.1.1 over the tunnel. Strict Private DNS can leave the tunnel
+  healthy while every lookup fails, and the old probe reported
+  **KONEKSI OK** anyway.
+- Name the Private DNS mode and host in **Dokumen → Rute**, so a strict
+  resolver that cannot be reached is visible instead of looking like a dead
+  VPN.
+- A failed system-DNS check, and the error message, explain how to recover:
+  set Private DNS to Automatic or turn it off for the tunnel.
+
 ## 1.0.16 - 2026-12-01
 
 - Notice a WireGuard tunnel that has gone dead. boringtun reports
