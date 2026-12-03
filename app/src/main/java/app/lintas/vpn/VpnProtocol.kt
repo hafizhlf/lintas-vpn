@@ -32,9 +32,9 @@ object VpnPreferences {
     fun loadDnsResolver(context: Context): String =
         resolveStoredDns(prefs(context).getString(KEY_DNS_RESOLVER, null))
 
-    fun saveDnsResolver(context: Context, address: String) {
+    fun saveDnsResolver(context: Context, settings: String) {
         prefs(context).edit()
-            .putString(KEY_DNS_RESOLVER, DnsResolver.normalize(address))
+            .putString(KEY_DNS_RESOLVER, DnsResolver.settings(settings))
             .apply()
     }
 
@@ -56,13 +56,12 @@ object VpnPreferences {
 }
 
 /**
- * The resolver to actually use, given whatever was stored.
+ * The resolver set to actually use, given whatever was stored.
  *
  * A value written by an older build, or one that was edited by hand, must not
  * leave the tunnel without a working resolver: anything that fails validation
- * is replaced by the default rather than surfaced as a failure later.
+ * is replaced by the default rather than surfaced as a failure later. A value
+ * from a build that stored a single address is read as that one address, which
+ * still leaves the tunnel with a resolver.
  */
-internal fun resolveStoredDns(stored: String?): String {
-    val text = DnsResolver.normalize(stored.orEmpty())
-    return if (DnsResolver.isValidAddress(text)) text else DnsResolver.DEFAULT_ADDRESS
-}
+internal fun resolveStoredDns(stored: String?): String = DnsResolver.settings(stored.orEmpty())

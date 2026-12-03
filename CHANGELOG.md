@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.25 - 2026-12-03
+
+- Give every DNS resolver a full set: primary and secondary, IPv4 and IPv6.
+  Only one address used to be registered, and Android asks the registered
+  servers in order, so a resolver that dropped a query had nothing to fall back
+  to and every lookup waited for a timeout. Measured through the tunnel with
+  AdGuard, `94.140.14.14` answered at p50 19 ms but p90 2595 ms, with some
+  queries timing out entirely; Quad9 at the same moment was p90 52 ms. A preset
+  now fills in four addresses, and the IPv6 pair is registered whenever the
+  tunnel has an IPv6 address, so an IPv6-only app is not translated to IPv4.
+  Custom input accepts several addresses separated by commas or spaces, and an
+  address from an older build is kept rather than discarded.
+- Point the connection test at the resolver the tunnel actually registered,
+  and show which address was tested. It used to query `1.1.1.1` regardless,
+  so a healthy Cloudflare probe could sit next to a failing user-chosen
+  resolver and still report OK.
+
+Verified on the emulator: `dumpsys connectivity` shows all four AdGuard
+addresses registered on the VPN network, and with `94.140.14.14` blocked by
+`iptables` the system resolver kept answering through `94.140.15.15` and both
+IPv6 addresses.
+
 ## 1.0.24 - 2026-12-03
 
 - Reconnect when the proxy ends the MASQUE tunnel. RFC 9484 makes the

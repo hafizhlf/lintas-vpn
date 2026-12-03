@@ -383,13 +383,13 @@ fun LintasApp(
         DnsResolverDialog(
             current = dnsResolver,
             privateDnsStrict = privateDnsStrictHost(),
-            onSave = { address ->
-                if (address == null) {
+            onSave = { settings ->
+                if (settings == null) {
                     VpnPreferences.resetDnsResolver(context)
-                    dnsResolver = DnsResolver.DEFAULT_ADDRESS
+                    dnsResolver = DnsResolver.defaultSettings
                 } else {
-                    VpnPreferences.saveDnsResolver(context, address)
-                    dnsResolver = address
+                    VpnPreferences.saveDnsResolver(context, settings)
+                    dnsResolver = settings
                 }
                 showDnsResolver = false
             },
@@ -1609,7 +1609,7 @@ private fun RouteScreen(
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
             DetailRow("Alamat WARP", warpAddress)
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
-            DetailRow("DNS", VpnPreferences.loadDnsResolver(LocalContext.current) + " · tunnel")
+            DetailRow("DNS", dnsDetailLabel())
             HorizontalDivider(color = PaperLine.copy(alpha = 0.55f))
             DetailRow("Private DNS", privateDnsLabel())
         }
@@ -1888,8 +1888,8 @@ private fun ProbeFeedback(probe: ProbeState) {
         Spacer(Modifier.width(7.dp))
         Text(
             text = when {
-                running -> "MENGUJI DNS 1.1.1.1 LEWAT TUNNEL…"
-                success -> "KONEKSI OK · ${probe.latencyMs ?: 0} ms · DNS 1.1.1.1 + sistem"
+                running -> "MENGUJI DNS LEWAT TUNNEL…"
+                success -> "KONEKSI OK · ${probe.latencyMs ?: 0} ms · DNS ${probe.target ?: "—"} + sistem"
                 else -> probe.message ?: "Uji koneksi gagal"
             },
             style = MaterialTheme.typography.labelSmall.copy(
@@ -2465,11 +2465,7 @@ private fun DocumentsScreen(
                 onClick = onOpenDnsResolver,
                 trailing = {
                     Text(
-                        if (dnsResolver == DnsResolver.DEFAULT_ADDRESS) {
-                            "Default"
-                        } else {
-                            dnsResolver
-                        } + if (splitTunnelActive) " · sambung ulang" else "",
+                        DnsResolver.label(dnsResolver)?.let { "$it · 4 server" } ?: dnsResolver,
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                         color = PaperMuted,
                         maxLines = 1,
@@ -3374,13 +3370,24 @@ private fun privateDnsLabel(): String {
 }
 
 /**
+ * Lists every resolver address registered on the tunnel. The detail row shows
+ * the whole set because that is what Android was given, and because a resolver
+ * that answers slowly is only diagnosable if you can see the fallback too.
+ */
+@Composable
+private fun dnsDetailLabel(): String {
+    val context = LocalContext.current
+    val addresses = DnsResolver.parse(VpnPreferences.loadDnsResolver(context))
+    return addresses.joinToString("\n")
+}
+
+/**
  * True when Android is pinned to a strict Private DNS provider. Since Android 10
  * that resolver wins over the VPN's own DNS servers, so the DNS setting has no
  * effect and the dialog says so instead of leaving the user guessing.
  */
 @Composable
-private fun privateDnsStrictHost(): Boolean {
-    val context = LocalContext.current
+private fun privateDnsStrictHost(): Boolean {    val context = LocalContext.current
     val mode = android.provider.Settings.Global.getString(
         context.contentResolver,
         "private_dns_mode",

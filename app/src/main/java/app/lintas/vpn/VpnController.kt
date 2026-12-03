@@ -32,6 +32,8 @@ data class ProbeState(
     val status: ProbeStatus = ProbeStatus.IDLE,
     val latencyMs: Long? = null,
     val message: String? = null,
+    /** The resolver address the last probe actually queried. */
+    val target: String? = null,
 )
 
 data class TunnelState(
@@ -103,8 +105,8 @@ object VpnController {
             }
     }
 
-    internal fun probeSuccess(latencyMs: Long) {
-        _probeState.value = ProbeState(status = ProbeStatus.SUCCESS, latencyMs = latencyMs)
+    internal fun probeSuccess(latencyMs: Long, target: String? = null) {
+        _probeState.value = ProbeState(status = ProbeStatus.SUCCESS, latencyMs = latencyMs, target = target)
     }
 
     internal fun probeFailure(message: String) {

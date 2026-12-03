@@ -31,11 +31,17 @@ import app.lintas.ui.theme.PaperLine
 import app.lintas.ui.theme.PaperLight
 import app.lintas.ui.theme.PaperMuted
 import app.lintas.ui.theme.StampOrange
+import app.lintas.vpn.DnsPreset
 import app.lintas.vpn.DnsResolver
 
 /**
- * Lets the user pick the resolver the tunnel hands to Android. [onSave] receives
- * the chosen address, or null to go back to the default.
+ * Lets the user pick the resolvers the tunnel hands to Android. [onSave]
+ * receives the chosen set, or null to go back to the default.
+ *
+ * A resolver is a set, not one address: Android asks the registered servers in
+ * order, so the primary, the secondary, and both IPv6 addresses are filled in
+ * together. One slow or dropped query then falls through to the next server
+ * instead of stalling the app.
  */
 @Composable
 internal fun DnsResolverDialog(
@@ -45,8 +51,12 @@ internal fun DnsResolverDialog(
     onDismiss: () -> Unit,
 ) {
     var text by remember { mutableStateOf(current) }
-    val normalized = DnsResolver.normalize(text)
-    val valid = DnsResolver.isValidAddress(normalized)
+    val addresses = DnsResolver.parse(text)
+    val valid = addresses.isNotEmpty()
+    val selected = DnsResolver.label(text)
+    // A resolver the user typed by hand has no preset; saying so avoids
+    // implying the chips cover it.
+    val custom = selected == null
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -62,7 +72,9 @@ internal fun DnsResolverDialog(
         text = {
             Column {
                 Text(
-                    "Server DNS untuk tunnel. Pilih resolver yang memblokir iklan dan pelacak.",
+                    "Server DNS untuk tunnel. Tiap resolver didaftarkan dengan alamat " +
+                        "primary, secondary, dan IPv6, jadi satu kueri yang gagal " +
+                        "dijawab server berikutnya.",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 16.sp),
                     color = PaperMuted,
                 )
@@ -71,9 +83,9 @@ internal fun DnsResolverDialog(
                     Row(modifier = Modifier.fillMaxWidth()) {
                         row.forEach { preset ->
                             DnsPresetChip(
-                                label = preset.label,
-                                selected = normalized == preset.address,
-                                onClick = { text = preset.address },
+                                preset = preset,
+                                selected = selected == preset.label,
+                                onClick = { text = preset.settings() },
                                 modifier = Modifier.weight(1f),
                             )
                             Spacer(Modifier.padding(horizontal = 3.dp))
@@ -85,21 +97,34 @@ internal fun DnsResolverDialog(
                 BasicTextField(
                     value = text,
                     onValueChange = { text = it },
-                    singleLine = true,
                     cursorBrush = SolidColor(StampOrange),
-                    textStyle = TextStyle(fontSize = 13.sp, color = PaperInk),
+                    textStyle = TextStyle(fontSize = 12.sp, color = PaperInk, lineHeight = 18.sp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .border(1.dp, if (valid) PaperLine else StampOrange, RoundedCornerShape(2.dp))
                         .padding(horizontal = 8.dp, vertical = 7.dp),
                 )
-                if (!valid) {
+                Text(
+                    when {
+                        addresses.isEmpty() ->
+                            "Alamat IPv4 atau IPv6 tidak valid. Resolver di jaringan lokal " +
+                                "(192.168.x.x) tidak bisa dipakai karena dikirim ke dalam tunnel."
+                        addresses.size == 1 ->
+                            "Hanya satu alamat terpakai. Tambahkan alamat kedua supaya kueri " +
+                                "yang gagal dijawab server lain."
+                        else -> "${addresses.size} alamat terdaftar."
+                    },
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 14.sp),
+                    color = if (addresses.size >= 2) PaperFaint else StampOrange,
+                    modifier = Modifier.padding(top = 5.dp),
+                )
+                if (custom && valid) {
                     Text(
-                        "Alamat IPv4 tidak valid. Resolver di jaringan lokal (192.168.x.x) " +
-                            "tidak bisa dipakai karena dikirim ke dalam tunnel.",
+                        "Alamat di luar daftar preset. Salin alamat secondary dan IPv6 " +
+                            "resolver yang Anda pakai, kalau ada.",
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.sp, lineHeight = 14.sp),
-                        color = StampOrange,
-                        modifier = Modifier.padding(top = 5.dp),
+                        color = PaperMuted,
+                        modifier = Modifier.padding(top = 4.dp),
                     )
                 }
                 if (privateDnsStrict) {
@@ -121,7 +146,7 @@ internal fun DnsResolverDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { onSave(DnsResolver.normalize(text)) },
+                onClick = { onSave(DnsResolver.settings(text)) },
                 enabled = valid,
             ) {
                 Text("Simpan", color = if (valid) StampOrange else PaperFaint)
@@ -129,7 +154,7 @@ internal fun DnsResolverDialog(
         },
         dismissButton = {
             Row {
-                if (current != DnsResolver.DEFAULT_ADDRESS) {
+                if (!DnsResolver.isDefault(current)) {
                     TextButton(onClick = { onSave(null) }) {
                         Text("Default", color = PaperMuted)
                     }
@@ -144,13 +169,13 @@ internal fun DnsResolverDialog(
 
 @Composable
 private fun DnsPresetChip(
-    label: String,
+    preset: DnsPreset,
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Text(
-        label,
+        preset.label,
         style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.5.sp),
         color = if (selected) PaperLight else PaperInk,
         modifier = modifier

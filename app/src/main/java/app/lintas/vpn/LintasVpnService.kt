@@ -890,11 +890,12 @@ class LintasVpnService : VpnService() {
             builder.addAddress(ipv6, 128)
             builder.addRoute("::", 0)
         }
-        // The resolver the user picked, which may filter ads and trackers. A
-        // custom one is registered alone: leaving Cloudflare's IPv6 server in
-        // place would let queries fall through to it and bypass the filtering.
-        val dnsAddress = VpnPreferences.loadDnsResolver(this)
-        DnsResolver.tunServers(dnsAddress, includeIpv6 = ipv6.isNotBlank())
+        // The resolver the user picked, which may filter ads and trackers. Its
+        // primary and secondary addresses, IPv4 and IPv6, are all registered:
+        // Android tries them in order, so a resolver that drops one query is
+        // covered by the next server instead of stalling the app.
+        val dnsSettings = VpnPreferences.loadDnsResolver(this)
+        DnsResolver.tunServers(dnsSettings, includeIpv6 = ipv6.isNotBlank())
             .forEach { builder.addDnsServer(it) }
         applySplitTunnel(builder)
         val established = builder.establish()
@@ -906,7 +907,7 @@ class LintasVpnService : VpnService() {
             syncUnderlyingNetworks()
             // Recorded so a "the filter does not work" report can be checked
             // against the resolver the tunnel actually got.
-            DiagnosticLog.log("DNS", "tunnel resolver=$dnsAddress")
+            DiagnosticLog.log("DNS", "tunnel resolver=$dnsSettings")
             if (privateDnsStrictHost() != null) {
                 DiagnosticLog.log(
                     "DNS",
@@ -1140,35 +1141,39 @@ class LintasVpnService : VpnService() {
                 VpnController.probeFailure("Tunnel belum siap")
                 return@launch
             }
+            // Query the resolver the tunnel actually registered. Testing
+            // Cloudflare regardless would report a healthy connection while
+            // the user's chosen resolver is the thing that cannot answer.
+            val target = DnsResolver.primaryAddress(VpnPreferences.loadDnsResolver(this@LintasVpnService))
             val started = System.nanoTime()
-            runCatching { probeDns() }
+            runCatching { probeDns(target) }
                 .onSuccess {
                     val latency = (System.nanoTime() - started) / 1_000_000L
                     if (!systemDnsResolves()) {
                         DiagnosticLog.log(
                             "PROBE",
-                            "system dns failed privateDns=${privateDnsStrictHost() ?: "off"}",
+                            "system dns failed target=$target privateDns=${privateDnsStrictHost() ?: "off"}",
                         )
                         VpnController.probeFailure(systemDnsFailureMessage())
                         return@launch
                     }
-                    DiagnosticLog.log("PROBE", "success latencyMs=$latency")
-                    VpnController.probeSuccess(latency)
+                    DiagnosticLog.log("PROBE", "success target=$target latencyMs=$latency")
+                    VpnController.probeSuccess(latency, target)
                 }
                 .onFailure { error ->
                     Log.w(TAG, "probe failed: ${error.message}")
                     val message = if (error is java.net.SocketTimeoutException) {
-                        "Tidak ada balasan dari WARP (timeout)"
+                        "Tidak ada balasan dari $target (timeout)"
                     } else {
-                        error.message ?: "Tidak ada balasan dari 1.1.1.1"
+                        error.message ?: "Tidak ada balasan dari $target"
                     }
-                    DiagnosticLog.log("PROBE", "failure message=$message")
+                    DiagnosticLog.log("PROBE", "failure target=$target message=$message")
                     VpnController.probeFailure(message)
                 }
         }
     }
 
-    private fun probeDns() {
+    private fun probeDns(target: String) {
         val query = dnsQuery()
         DatagramSocket().use { socket ->
             socket.soTimeout = PROBE_TIMEOUT_MS
@@ -1176,7 +1181,7 @@ class LintasVpnService : VpnService() {
                 DatagramPacket(
                     query,
                     query.size,
-                    InetAddress.getByName("1.1.1.1"),
+                    InetAddress.getByName(target),
                     53,
                 ),
             )
@@ -1214,9 +1219,15 @@ class LintasVpnService : VpnService() {
         }
     }
 
+    /**
+     * Sends one DNS query into the tunnel right after it comes up. This is a
+     * warm-up, not a health check: it only exists so the first real lookup does
+     * not pay for a cold path. It targets the resolver the tunnel registered.
+     */
     private fun sendWarpProbe() {
         if (tun == null) return
         val query = dnsQuery()
+        val target = DnsResolver.primaryAddress(VpnPreferences.loadDnsResolver(this))
         scope.launch {
             runCatching {
                 DatagramSocket().use { socket ->
@@ -1224,7 +1235,7 @@ class LintasVpnService : VpnService() {
                         DatagramPacket(
                             query,
                             query.size,
-                            InetAddress.getByName("1.1.1.1"),
+                            InetAddress.getByName(target),
                             53,
                         ),
                     )
