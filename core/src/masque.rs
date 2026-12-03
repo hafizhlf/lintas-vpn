@@ -14,6 +14,10 @@ const MAX_DATAGRAM_SIZE: usize = 1350;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How often quiche's path metrics are sampled. They are cheap getters, but
+/// there is no point copying them on every poll wakeup.
+const STATS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const IDLE_TIMEOUT_MS: u64 = 30_000;
 const TUN_BUFFER: usize = 2048;
 const UDP_BUFFER: usize = 65_535;
@@ -248,6 +252,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     // timeout proves the device was gone — and quiche's CLOCK_MONOTONIC timers
     // never saw that time pass.
     let mut last_tick = boottime();
+    let mut last_sample = boottime();
 
     let mut poll_fds = [
         libc::pollfd {
@@ -370,7 +375,19 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
 
         loop {
             match h3.poll(&mut conn) {
-                Ok(_) => {}
+                // The CONNECT-IP request stream *is* the tunnel (RFC 9484
+                // section 4.1): the proxy tears the tunnel down by closing or
+                // resetting that stream, and it may keep the QUIC connection
+                // alive. Ignoring this event left the loop sending datagrams
+                // into a flow the server no longer forwarded, while keepalive
+                // ACKs kept the liveness check happy, so the app showed a
+                // connected tunnel that carried nothing until a manual
+                // reconnect. Hand the path back to the service instead.
+                Ok((id, event)) => {
+                    if let Some(reason) = tunnel_end_reason(id, &event, stream_id) {
+                        bail!("MASQUE CONNECT-IP stream {reason}");
+                    }
+                }
                 Err(quiche::h3::Error::Done) => break,
                 Err(e) => bail!("h3 poll: {e}"),
             }
@@ -406,6 +423,33 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                 "MASQUE path went stale across suspend: {}s gap",
                 gap.as_secs()
             );
+        }
+
+        // Sample quiche's own view of the path once a second. Our counters
+        // show what the app moved, but not why it moved slowly: a collapsed
+        // congestion window, a rising RTT, and retransmissions look identical
+        // in throughput alone, and they need different fixes.
+        if now.saturating_sub(last_sample) >= STATS_SAMPLE_INTERVAL {
+            last_sample = now;
+            let quic = conn.stats();
+            // Several paths can exist after a migration; the active one is the
+            // path the tunnel is actually using.
+            let path = conn
+                .path_stats()
+                .find(|path| path.active)
+                .or_else(|| conn.path_stats().next());
+            stats
+                .lost_packets
+                .store(quic.lost as u64, Ordering::Relaxed);
+            stats
+                .retrans_packets
+                .store(quic.retrans as u64, Ordering::Relaxed);
+            if let Some(path) = path {
+                stats
+                    .rtt_ms
+                    .store(path.rtt.as_millis() as u64, Ordering::Relaxed);
+                stats.cwnd_bytes.store(path.cwnd as u64, Ordering::Relaxed);
+            }
         }
 
         if now.saturating_sub(last_keepalive) >= KEEPALIVE_INTERVAL {
@@ -583,6 +627,19 @@ fn writable(fd: i32) -> bool {
     unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
 }
 
+/// Why the tunnel ended, if this H3 event says the CONNECT-IP request stream
+/// is over. The request stream carries the tunnel (RFC 9484 section 4.1), so
+/// its end means the tunnel is gone even when the QUIC connection stays up.
+fn tunnel_end_reason(id: u64, event: &quiche::h3::Event, stream_id: u64) -> Option<String> {
+    match event {
+        quiche::h3::Event::Finished if id == stream_id => Some("closed by the peer".to_string()),
+        quiche::h3::Event::Reset(code) if id == stream_id => {
+            Some(format!("reset by the peer: {code}"))
+        }
+        _ => None,
+    }
+}
+
 fn parse_datagram<'a>(datagram: &'a [u8], expected_flow_id: u64) -> Option<&'a [u8]> {
     let mut cursor = Octets::with_slice(datagram);
     let flow_id = cursor.get_varint().ok()?;
@@ -664,4 +721,53 @@ fn ipv4_checksum(header: &[u8]) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CONNECT_STREAM: u64 = 8;
+
+    /// The CONNECT-IP request stream is the tunnel itself. Its close must end
+    /// the transport so the service reconnects, instead of sending packets
+    /// into a flow the proxy stopped forwarding.
+    #[test]
+    fn request_stream_finished_ends_the_tunnel() {
+        let reason =
+            tunnel_end_reason(CONNECT_STREAM, &quiche::h3::Event::Finished, CONNECT_STREAM);
+        assert!(reason.is_some());
+    }
+
+    #[test]
+    fn request_stream_reset_ends_the_tunnel() {
+        let reason = tunnel_end_reason(
+            CONNECT_STREAM,
+            &quiche::h3::Event::Reset(0x10),
+            CONNECT_STREAM,
+        );
+        let reason = reason.expect("a reset must end the tunnel");
+        assert!(reason.contains("reset"), "{reason}");
+    }
+
+    /// Other streams ending (QPACK, control, or a request the app did not
+    /// open) must not tear the tunnel down.
+    #[test]
+    fn other_streams_do_not_end_the_tunnel() {
+        assert!(tunnel_end_reason(
+            CONNECT_STREAM + 4,
+            &quiche::h3::Event::Finished,
+            CONNECT_STREAM
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn headers_do_not_end_the_tunnel() {
+        let event = quiche::h3::Event::Headers {
+            list: vec![],
+            more_frames: true,
+        };
+        assert!(tunnel_end_reason(CONNECT_STREAM, &event, CONNECT_STREAM).is_none());
+    }
 }

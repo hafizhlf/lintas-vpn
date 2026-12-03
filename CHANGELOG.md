@@ -1,5 +1,28 @@
 # Changelog
 
+## 1.0.24 - 2026-12-03
+
+- Reconnect when the proxy ends the MASQUE tunnel. RFC 9484 makes the
+  CONNECT-IP request stream the tunnel itself, and the proxy tears it down by
+  closing or resetting that stream while it may leave the QUIC connection open.
+  The loop ignored those H3 events, so it kept sending datagrams into a flow the
+  proxy no longer forwarded. Keepalive ACKs still arrived, which satisfied the
+  liveness check, so the app showed a connected tunnel that carried almost
+  nothing until the user reconnected by hand. That matches the report of a
+  session still running after 13 hours at 52 B/s. The transport now ends when
+  the CONNECT-IP stream is closed or reset, and the service reconnects.
+- Log quiche's own path metrics in the STATS line: `rtt=`, `cwnd=`, `lost=`,
+  `retrans=`. Throughput alone cannot tell a collapsed congestion window from a
+  rising RTT or a dead flow, and each needs a different fix.
+
+Verified on the emulator with a 500 MB MASQUE download: `rtt=13–32ms`,
+`cwnd=30–68 KB`, `dropped=0`, about 2 MB/s, and the new counters appear in
+every STATS line. The stream-close path itself was not reproduced end to end:
+forcing Cloudflare to abandon a live flow is not something the client can do.
+It is covered by unit tests on the event classifier the loop calls, and the
+bail reason is written to the diagnostics log as `native stopped error=...`
+so the next report can confirm it.
+
 ## 1.0.23 - 2026-12-02
 
 - Stop losing packets when the MASQUE send queue is full. 1.0.22 checked the

@@ -82,6 +82,16 @@ pub(crate) struct Stats {
     /// iteration. A large value means the socket buffer is acting as a queue,
     /// which is what makes latency grow under load.
     pub(crate) net_rx_burst: AtomicU64,
+    /// quiche's smoothed RTT for the active path, in milliseconds. A rising
+    /// value is a path problem, not an application one.
+    pub(crate) rtt_ms: AtomicU64,
+    /// Congestion window of the active path, in bytes. A collapsed window
+    /// explains throughput that stays low after a loss burst.
+    pub(crate) cwnd_bytes: AtomicU64,
+    /// QUIC packets the connection gave up on, and packets it had to send
+    /// again. Both climbing means the path is dropping data.
+    pub(crate) lost_packets: AtomicU64,
+    pub(crate) retrans_packets: AtomicU64,
     /// Set once the transport itself is up: a first authenticated WireGuard
     /// packet, or an accepted MASQUE CONNECT-IP request. Receiving any UDP
     /// packet is not enough, since that includes handshake replies.
@@ -99,6 +109,10 @@ impl Stats {
             dropped_rx: AtomicU64::new(0),
             tx_deferred: AtomicU64::new(0),
             net_rx_burst: AtomicU64::new(0),
+            rtt_ms: AtomicU64::new(0),
+            cwnd_bytes: AtomicU64::new(0),
+            lost_packets: AtomicU64::new(0),
+            retrans_packets: AtomicU64::new(0),
             established: AtomicBool::new(false),
         }
     }
@@ -787,25 +801,42 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
     _class: JClass,
     handle: jlong,
 ) -> jlongArray {
-    let (packets, tx_bytes, rx_bytes, net_rx, net_tx, established, dropped, burst, tx_deferred) =
-        if handle == 0 {
-            (0, 0, 0, 0, 0, false, 0, 0, 0)
-        } else {
-            let state = unsafe { &*(handle as *const Handle) };
-            (
-                state.stats.packets.load(Ordering::Relaxed),
-                state.stats.bytes.load(Ordering::Relaxed),
-                state.stats.rx_bytes.load(Ordering::Relaxed),
-                state.stats.net_rx_packets.load(Ordering::Relaxed),
-                state.stats.net_tx_packets.load(Ordering::Relaxed),
-                state.stats.established.load(Ordering::Relaxed),
-                state.stats.dropped_rx.load(Ordering::Relaxed),
-                state.stats.net_rx_burst.load(Ordering::Relaxed),
-                state.stats.tx_deferred.load(Ordering::Relaxed),
-            )
-        };
+    let (
+        packets,
+        tx_bytes,
+        rx_bytes,
+        net_rx,
+        net_tx,
+        established,
+        dropped,
+        burst,
+        tx_deferred,
+        rtt_ms,
+        cwnd_bytes,
+        lost,
+        retrans,
+    ) = if handle == 0 {
+        (0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0)
+    } else {
+        let state = unsafe { &*(handle as *const Handle) };
+        (
+            state.stats.packets.load(Ordering::Relaxed),
+            state.stats.bytes.load(Ordering::Relaxed),
+            state.stats.rx_bytes.load(Ordering::Relaxed),
+            state.stats.net_rx_packets.load(Ordering::Relaxed),
+            state.stats.net_tx_packets.load(Ordering::Relaxed),
+            state.stats.established.load(Ordering::Relaxed),
+            state.stats.dropped_rx.load(Ordering::Relaxed),
+            state.stats.net_rx_burst.load(Ordering::Relaxed),
+            state.stats.tx_deferred.load(Ordering::Relaxed),
+            state.stats.rtt_ms.load(Ordering::Relaxed),
+            state.stats.cwnd_bytes.load(Ordering::Relaxed),
+            state.stats.lost_packets.load(Ordering::Relaxed),
+            state.stats.retrans_packets.load(Ordering::Relaxed),
+        )
+    };
 
-    match env.new_long_array(9) {
+    match env.new_long_array(13) {
         Ok(array) => {
             let values = [
                 packets as jlong,
@@ -817,6 +848,10 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 dropped as jlong,
                 burst as jlong,
                 tx_deferred as jlong,
+                rtt_ms as jlong,
+                cwnd_bytes as jlong,
+                lost as jlong,
+                retrans as jlong,
             ];
             if env.set_long_array_region(&array, 0, &values).is_err() {
                 return std::ptr::null_mut();

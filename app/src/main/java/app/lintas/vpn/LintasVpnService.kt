@@ -1095,7 +1095,11 @@ class LintasVpnService : VpnService() {
                                     "netRx=${stats.getOrElse(2) { 0L }} " +
                                     "burst=${stats.getOrElse(7) { 0L }} " +
                                     "dropped=${stats.getOrElse(6) { 0L }} " +
-                                    "deferred=${stats.getOrElse(8) { 0L }}",
+                                    "deferred=${stats.getOrElse(8) { 0L }} " +
+                                    "rtt=${stats.getOrElse(9) { 0L }}ms " +
+                                    "cwnd=${stats.getOrElse(10) { 0L }} " +
+                                    "lost=${stats.getOrElse(11) { 0L }} " +
+                                    "retrans=${stats.getOrElse(12) { 0L }}",
                             )
                             lastTxBytes = txNow
                             lastRxBytes = rxNow
