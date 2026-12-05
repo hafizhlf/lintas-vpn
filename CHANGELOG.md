@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.0.26 - 2026-12-06
+
+- Add a DNS cache inside the tunnel, off by default, with a switch on the
+  Dokumen page. Android's own resolver cache sits in front of the app and
+  expires on the same TTL, so a passive cache would almost never answer
+  anything; this one is warm. It learns every answer that passes, answers a
+  repeat lookup while the entry is fresh, and re-resolves a name shortly before
+  its TTL runs out, so the next lookup is already in the cache. Measured on the
+  emulator through MASQUE with a 60-second record: the refresh fired at 40 s and
+  50 s, and at 80 s — twenty seconds after the original answer expired — every
+  query returned in 0 ms.
+- The cache fails open everywhere: malformed packets, truncated answers,
+  negative answers, fragments, and DNS over anything but UDP to a registered
+  resolver are all forwarded untouched. TCP, DoT (Private DNS), and DNSSEC
+  answers are not reused across query variants: the DNSSEC-OK bit is part of
+  the cache key, since a validating client must not receive a plain answer.
+- Fix the Dokumen page eating vertical space with a custom resolver. The DNS
+  row printed every address inline, which squeezed the "DNS" title into a
+  one-letter column and pushed the update row off the bottom; the page also only
+  scrolled on short screens, so on a tall phone the content was simply clipped.
+  The row now shows the resolver name and the server count, and the page always
+  scrolls.
+
+Verified on the emulator: all four addresses of a custom resolver registered on
+the VPN network, the DNS row reads "Kustom · 4 server" on one line, and
+PEMBARUAN plus the version footer are visible without scrolling. With the cache
+on, direct queries to the registered resolver returned 0 ms on every repeat and
+the STATS line reports `dnsHits`, `dnsEntries`, and `dnsRefresh`.
+
 ## 1.0.25 - 2026-12-03
 
 - Give every DNS resolver a full set: primary and secondary, IPv4 and IPv6.

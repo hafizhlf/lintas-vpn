@@ -1,13 +1,14 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use octets::{Octets, OctetsMut};
 use quiche::h3::NameValue;
 use ring::rand::SecureRandom;
 
+use crate::dns::DnsCache;
 use crate::Stats;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
@@ -41,6 +42,13 @@ const QUEUE_FULL_WAIT: Duration = Duration::from_millis(2);
 /// means the server has already dropped the connection.
 const SUSPEND_GAP_THRESHOLD: Duration = Duration::from_secs(30);
 
+/// How often the DNS cache is asked for refresh queries.
+const REFRESH_TICK: Duration = Duration::from_secs(1);
+
+/// Expired entries are swept less often than refresh is checked; one minute
+/// keeps the map small without touching it on every wakeup.
+const EXPIRE_TICK: Duration = Duration::from_secs(60);
+
 pub struct MasqueConfig {
     pub tun_fd: i32,
     pub udp_fd: i32,
@@ -50,6 +58,9 @@ pub struct MasqueConfig {
     pub local: SocketAddr,
     pub sni: String,
     pub endpoint_pub_key_pem: Option<String>,
+    pub dns_resolvers: String,
+    pub dns_local: String,
+    pub dns_cache_enabled: bool,
 }
 
 /// Monotonic clock that keeps counting while the device is suspended.
@@ -267,6 +278,14 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         },
     ];
 
+    let dns = Arc::new(Mutex::new(DnsCache::new(
+        config.dns_cache_enabled,
+        &config.dns_resolvers,
+        &config.dns_local,
+    )));
+    let mut last_refresh = boottime();
+    let mut last_expire = boottime();
+
     while !stop.load(Ordering::Relaxed) {
         let wait = conn
             .timeout()
@@ -323,6 +342,24 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                     }
                     let packet = &mut tun_buf[..n as usize];
                     if prepare_outgoing(packet).is_ok() {
+                        // A cached DNS answer goes straight back to the TUN
+                        // instead of into the tunnel: it costs neither the
+                        // resolver's latency nor a round trip through WARP.
+                        let cached = {
+                            let mut cache = dns.lock().unwrap();
+                            let reply = cache.intercept_outbound(packet, Instant::now());
+                            if reply.is_some() {
+                                stats.publish_dns(&cache);
+                            }
+                            reply
+                        };
+                        if let Some(reply) = cached {
+                            write_tun(config.tun_fd, &reply, &stats);
+                            if !readable(config.tun_fd) {
+                                break;
+                            }
+                            continue;
+                        }
                         // Reuse one buffer: allocating per packet adds up at
                         // line rate and hands the allocator a fresh block for
                         // every datagram in a bulk transfer.
@@ -401,7 +438,17 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                     if let Some(packet) = parse_datagram(datagram, flow_id) {
                         if validate_incoming(packet).is_ok() {
                             stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
-                            write_tun(config.tun_fd, packet, &stats);
+                            let consumed = {
+                                let mut cache = dns.lock().unwrap();
+                                let consumed = cache.observe_inbound(packet, Instant::now());
+                                if consumed {
+                                    stats.publish_dns(&cache);
+                                }
+                                consumed
+                            };
+                            if !consumed {
+                                write_tun(config.tun_fd, packet, &stats);
+                            }
                         }
                     }
                 }
@@ -455,6 +502,32 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         if now.saturating_sub(last_keepalive) >= KEEPALIVE_INTERVAL {
             last_keepalive = now;
             let _ = conn.send_ack_eliciting();
+        }
+
+        // Refresh names before their TTL runs out, so a repeat lookup is
+        // answered from the cache instead of waiting on the resolver.
+        if now.saturating_sub(last_refresh) >= REFRESH_TICK {
+            last_refresh = now;
+            let queries = {
+                let mut cache = dns.lock().unwrap();
+                if now.saturating_sub(last_expire) >= EXPIRE_TICK {
+                    last_expire = now;
+                    cache.expire(Instant::now());
+                }
+                let queries = cache.maybe_refresh(Instant::now());
+                stats.publish_dns(&cache);
+                queries
+            };
+            for query in queries {
+                datagram_buf.clear();
+                datagram_buf.extend_from_slice(&flow_prefix);
+                datagram_buf.extend_from_slice(&query);
+                // A refresh is best effort: if the queue is full this round is
+                // skipped and the next lookup simply goes to the network.
+                if conn.dgram_send(&datagram_buf).is_ok() {
+                    stats.net_tx_packets.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         conn.on_timeout();
         flush(&mut conn, config.udp_fd, config.peer, &mut out)?;

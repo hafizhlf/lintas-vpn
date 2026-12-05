@@ -176,6 +176,9 @@ fun LintasApp(
     var dnsResolver by remember {
         mutableStateOf(VpnPreferences.loadDnsResolver(context))
     }
+    var dnsCacheEnabled by rememberSaveable {
+        mutableStateOf(VpnPreferences.loadDnsCache(context))
+    }
     val connected = tunnel.status == TunnelStatus.CONNECTED
     val nowMillis = rememberNow(connected || tunnel.holding)
     val downloadSpeed = rememberDownloadSpeed(tunnel)
@@ -305,6 +308,16 @@ fun LintasApp(
                         onOpenSplitTunnel = { showSplitTunnel = true },
                         dnsResolver = dnsResolver,
                         onOpenDnsResolver = { showDnsResolver = true },
+                        dnsCacheEnabled = dnsCacheEnabled,
+                        onDnsCacheToggle = { enabled ->
+                            VpnPreferences.saveDnsCache(context, enabled)
+                            dnsCacheEnabled = enabled
+                            toastMessage = if (enabled) {
+                                "CACHE DNS AKTIF UNTUK KONEKSI BERIKUTNYA"
+                            } else {
+                                "CACHE DNS NONAKTIF"
+                            }
+                        },
                         diagnosticsEnabled = diagnosticsEnabled,
                         onDiagnosticsToggle = { enabled ->
                             DiagnosticLog.setEnabled(context, enabled)
@@ -2264,6 +2277,8 @@ private fun DocumentsScreen(
     onOpenSplitTunnel: () -> Unit,
     dnsResolver: String,
     onOpenDnsResolver: () -> Unit,
+    dnsCacheEnabled: Boolean,
+    onDnsCacheToggle: (Boolean) -> Unit,
     diagnosticsEnabled: Boolean,
     onDiagnosticsToggle: (Boolean) -> Unit,
 ) {
@@ -2309,13 +2324,11 @@ private fun DocumentsScreen(
         identity != null -> StampGreen
         else -> StampOrange
     }
-    val configuration = LocalConfiguration.current
-    val scrollable = configuration.screenHeightDp < 700 || configuration.fontScale > 1.15f
-    val pageModifier = if (scrollable) {
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-    } else {
-        Modifier.fillMaxSize()
-    }
+    // This page always scrolls. A custom resolver set, a long WARP error, or a
+    // large font size pushes the update row past the bottom, and a clipped page
+    // reads as a missing feature. A weight spacer cannot live in a scrolling
+    // column, so the footer follows the content instead of sticking down.
+    val pageModifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
 
     Column(
         modifier = pageModifier.padding(horizontal = 20.dp, vertical = 6.dp),
@@ -2464,12 +2477,17 @@ private fun DocumentsScreen(
                 subtitle = "Resolver yang memblokir iklan dan pelacak.",
                 onClick = onOpenDnsResolver,
                 trailing = {
+                    // Only the name and the server count belong here. Listing
+                    // the addresses inline pushed the title into a one-letter
+                    // column and made the row as tall as the page. The full set
+                    // is on the Sesi page, where it has room.
                     Text(
-                        DnsResolver.label(dnsResolver)?.let { "$it · 4 server" } ?: dnsResolver,
+                        "${DnsResolver.label(dnsResolver) ?: "Kustom"} · ${DnsResolver.parse(dnsResolver).size} server",
                         style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
                         color = PaperMuted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 140.dp),
                     )
                     Spacer(Modifier.width(4.dp))
                     Text(
@@ -2480,47 +2498,33 @@ private fun DocumentsScreen(
                 },
             )
             HorizontalDivider(color = PaperLine.copy(alpha = 0.65f), thickness = 1.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .toggleable(
-                        value = diagnosticsEnabled,
-                        role = Role.Checkbox,
-                        onValueChange = onDiagnosticsToggle,
-                    )
-                    .padding(vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        "Log diagnostik",
-                        style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
-                        color = PaperInk,
-                    )
-                    Text(
-                        if (diagnosticsEnabled) {
-                            "Aktif. Event koneksi dan error transport dicatat."
-                        } else {
-                            "Nonaktif. Aktifkan saat perlu."
-                        },
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp, lineHeight = 15.sp),
-                        color = PaperMuted,
-                        modifier = Modifier.padding(top = 1.dp),
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-                StampCheck(checked = diagnosticsEnabled)
-            }
+            PreferenceToggleRow(
+                title = "Cache DNS",
+                subtitle = if (dnsCacheEnabled) {
+                    "Nama yang sering dipakai disegarkan sebelum kedaluwarsa."
+                } else {
+                    "Nonaktif. Android tetap memakai cache bawaannya."
+                },
+                checked = dnsCacheEnabled,
+                onToggle = onDnsCacheToggle,
+            )
+            HorizontalDivider(color = PaperLine.copy(alpha = 0.65f), thickness = 1.dp)
+            PreferenceToggleRow(
+                title = "Log diagnostik",
+                subtitle = if (diagnosticsEnabled) {
+                    "Aktif. Event koneksi dan error transport dicatat."
+                } else {
+                    "Nonaktif. Aktifkan saat perlu."
+                },
+                checked = diagnosticsEnabled,
+                onToggle = onDiagnosticsToggle,
+            )
         }
 
         SectionLabel("PEMBARUAN")
         UpdateCard(update = update, onClick = onOpenUpdate)
 
-        if (scrollable) {
-            Spacer(Modifier.height(12.dp))
-        } else {
-            Spacer(Modifier.weight(1f))
-        }
+        Spacer(Modifier.height(12.dp))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2773,6 +2777,42 @@ private fun PreferenceRow(
         Row(verticalAlignment = Alignment.CenterVertically) {
             trailing()
         }
+    }
+}
+
+@Composable
+private fun PreferenceToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onToggle: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = onToggle,
+            )
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
+                color = PaperInk,
+            )
+            Text(
+                subtitle,
+                style = MaterialTheme.typography.bodySmall.copy(fontSize = 10.5.sp, lineHeight = 15.sp),
+                color = PaperMuted,
+                modifier = Modifier.padding(top = 1.dp),
+            )
+        }
+        Spacer(Modifier.width(10.dp))
+        StampCheck(checked = checked)
     }
 }
 

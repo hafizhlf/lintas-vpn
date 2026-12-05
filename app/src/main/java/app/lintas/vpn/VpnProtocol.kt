@@ -17,6 +17,7 @@ object VpnPreferences {
     private const val KEY_PROTOCOL = "vpn_protocol"
     private const val KEY_EXCLUDED_APPS = "split_tunnel_excluded_apps"
     private const val KEY_DNS_RESOLVER = "dns_resolver"
+    private const val KEY_DNS_CACHE = "dns_cache"
 
     fun loadProtocol(context: Context): VpnProtocol {
         val value = prefs(context).getString(KEY_PROTOCOL, null)
@@ -40,6 +41,18 @@ object VpnPreferences {
 
     fun resetDnsResolver(context: Context) {
         prefs(context).edit().remove(KEY_DNS_RESOLVER).apply()
+    }
+
+    /**
+     * Whether the tunnel keeps recently used names warm ahead of their TTL.
+     * Off by default: Android's own resolver already caches answers, and this
+     * one only adds value by refreshing before that cache expires.
+     */
+    fun loadDnsCache(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_DNS_CACHE, false)
+
+    fun saveDnsCache(context: Context, enabled: Boolean) {
+        prefs(context).edit().putBoolean(KEY_DNS_CACHE, enabled).apply()
     }
 
     fun loadExcludedApps(context: Context): Set<String> =

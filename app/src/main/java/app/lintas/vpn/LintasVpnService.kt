@@ -71,6 +71,9 @@ class LintasVpnService : VpnService() {
     @Volatile private var lastNetworkSnapshot: UnderlyingNetworkMonitor.Snapshot? = null
     @Volatile private var transportTransition = false
     @Volatile private var initialConnect = false
+    /** Tunnel addresses, so the DNS cache can build refresh queries. */
+    @Volatile private var tunIpv4: String? = null
+    @Volatile private var tunIpv6: String? = null
     private var networkMonitor: UnderlyingNetworkMonitor? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -371,6 +374,9 @@ class LintasVpnService : VpnService() {
             reserved,
             address.hostAddress.orEmpty(),
             attempt.port,
+            dnsCacheResolvers(),
+            tunLocalAddress(),
+            VpnPreferences.loadDnsCache(this),
         )
 
         if (handle == 0L) {
@@ -510,6 +516,9 @@ class LintasVpnService : VpnService() {
             socket.localPort,
             MASQUE_SNI,
             identity.masqueEndpointPublicKeyPem.orEmpty(),
+            dnsCacheResolvers(),
+            tunLocalAddress(),
+            VpnPreferences.loadDnsCache(this),
         )
 
         if (handle == 0L) {
@@ -875,6 +884,8 @@ class LintasVpnService : VpnService() {
         val ipv4 = rawIpv4.substringBefore('/').trim()
         if (ipv4.isBlank()) return null
         val ipv6 = rawIpv6.substringBefore('/').trim()
+        tunIpv4 = ipv4
+        tunIpv6 = ipv6.ifBlank { null }
 
         val builder = Builder()
             .setSession("Lintas WARP")
@@ -1100,7 +1111,10 @@ class LintasVpnService : VpnService() {
                                     "rtt=${stats.getOrElse(9) { 0L }}ms " +
                                     "cwnd=${stats.getOrElse(10) { 0L }} " +
                                     "lost=${stats.getOrElse(11) { 0L }} " +
-                                    "retrans=${stats.getOrElse(12) { 0L }}",
+                                    "retrans=${stats.getOrElse(12) { 0L }} " +
+                                    "dnsHits=${stats.getOrElse(13) { 0L }} " +
+                                    "dnsEntries=${stats.getOrElse(14) { 0L }} " +
+                                    "dnsRefresh=${stats.getOrElse(15) { 0L }}",
                             )
                             lastTxBytes = txNow
                             lastRxBytes = rxNow
@@ -1274,7 +1288,25 @@ class LintasVpnService : VpnService() {
         udpSocket = null
     }
 
-    @Synchronized
+    /**
+     * The resolver set the tunnel registered, as one string for the native
+     * cache. Keeping the ordering matters: the cache only accepts answers that
+     * come from one of these addresses.
+     */
+    private fun dnsCacheResolvers(): String {
+        val settings = VpnPreferences.loadDnsResolver(this)
+        return DnsResolver.tunServers(settings, includeIpv6 = tunIpv6 != null)
+            .joinToString(", ")
+    }
+
+    /**
+     * The tunnel's own addresses, the source a cache refresh is sent from. Both
+     * families are passed because an IPv6 resolver can only be reached from an
+     * IPv6 source; the native cache picks the one that matches each resolver.
+     */
+    private fun tunLocalAddress(): String =
+        listOfNotNull(tunIpv4, tunIpv6).filter { it.isNotBlank() }.joinToString(", ")
+
     private fun closeResources() {
         closeTransport()
         runCatching { tun?.close() }

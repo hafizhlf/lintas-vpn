@@ -30,7 +30,10 @@ public final class NativeCore {
             byte[] peerPublicKey,
             byte[] reserved,
             String peerAddress,
-            int peerPort
+            int peerPort,
+            String dnsResolvers,
+            String dnsLocalAddress,
+            boolean dnsCacheEnabled
     );
 
     public static native long startMasque(
@@ -43,7 +46,10 @@ public final class NativeCore {
             String localAddress,
             int localPort,
             String sni,
-            String endpointPublicKeyPem
+            String endpointPublicKeyPem,
+            String dnsResolvers,
+            String dnsLocalAddress,
+            boolean dnsCacheEnabled
     );
 
     public static native void stop(long handle);

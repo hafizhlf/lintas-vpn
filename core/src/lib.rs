@@ -12,6 +12,7 @@ use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jstring};
 use jni::JNIEnv;
 
+mod dns;
 mod masque;
 
 /// How long a handshake restarted after session expiry gets a reply before
@@ -29,6 +30,11 @@ const DRAIN_BATCH: usize = 64;
 /// A handshake initiation (1) or cookie reply (3) arrives without one.
 const WIREGUARD_HANDSHAKE_RESPONSE: u8 = 2;
 const WIREGUARD_DATA: u8 = 4;
+
+/// How often the DNS cache is swept and asked for refresh queries. One second
+/// is far below the shortest refresh window, so a name is never refreshed late
+/// because this tick missed it.
+const REFRESH_TICK: Duration = Duration::from_secs(1);
 
 /// Tracks the window a restarted handshake has to succeed.
 ///
@@ -96,6 +102,12 @@ pub(crate) struct Stats {
     /// packet, or an accepted MASQUE CONNECT-IP request. Receiving any UDP
     /// packet is not enough, since that includes handshake replies.
     pub(crate) established: AtomicBool,
+    /// Queries the DNS cache answered without leaving the device.
+    pub(crate) dns_hits: AtomicU64,
+    /// Names currently in the DNS cache.
+    pub(crate) dns_entries: AtomicU64,
+    /// Background refreshes the DNS cache has sent.
+    pub(crate) dns_refreshes: AtomicU64,
 }
 
 impl Stats {
@@ -114,7 +126,17 @@ impl Stats {
             lost_packets: AtomicU64::new(0),
             retrans_packets: AtomicU64::new(0),
             established: AtomicBool::new(false),
+            dns_hits: AtomicU64::new(0),
+            dns_entries: AtomicU64::new(0),
+            dns_refreshes: AtomicU64::new(0),
         }
+    }
+
+    fn publish_dns(&self, cache: &dns::DnsCache) {
+        self.dns_hits.store(cache.hits(), Ordering::Relaxed);
+        self.dns_entries.store(cache.entries(), Ordering::Relaxed);
+        self.dns_refreshes
+            .store(cache.refresh_count(), Ordering::Relaxed);
     }
 }
 
@@ -170,10 +192,12 @@ fn wireguard_loop(
     peer: SocketAddr,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
+    dns: Arc<Mutex<dns::DnsCache>>,
 ) -> Result<()> {
     let mut tun_buf = vec![0u8; 65_536];
     let mut udp_buf = vec![0u8; 65_536];
     let mut out = vec![0u8; 65_536 + 64];
+    let mut last_refresh = Instant::now();
 
     let mut poll_fds = [
         libc::pollfd {
@@ -227,10 +251,35 @@ fn wireguard_loop(
                     if read <= 0 {
                         break;
                     }
+                    let packet = &tun_buf[..read as usize];
+
+                    // A DNS answer the cache still holds is written straight
+                    // back to the TUN: it never leaves the device, so it costs
+                    // neither the resolver's latency nor a trip through WARP.
+                    // The cheap packet check keeps this off the bulk path: the
+                    // cache is only consulted for UDP port 53.
+                    let cached = if dns::is_dns_query(packet) {
+                        let mut cache = dns.lock().unwrap();
+                        let reply = cache.intercept_outbound(packet, Instant::now());
+                        if reply.is_some() {
+                            stats.publish_dns(&cache);
+                        }
+                        reply
+                    } else {
+                        None
+                    };
+                    if let Some(reply) = cached {
+                        tun_write(tun_fd, &reply, &stats);
+                        if !readable(tun_fd) {
+                            break;
+                        }
+                        continue;
+                    }
+
                     stats.packets.fetch_add(1, Ordering::Relaxed);
                     stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
 
-                    match tunn.encapsulate(&tun_buf[..read as usize], &mut out) {
+                    match tunn.encapsulate(packet, &mut out) {
                         TunnResult::WriteToNetwork(packet) => {
                             inject_client_id(packet, reserved);
                             udp_send(udp_fd, packet, peer, &stats);
@@ -302,6 +351,13 @@ fn wireguard_loop(
                                 // live no matter what type carried it.
                                 stats.established.store(true, Ordering::Relaxed);
                                 recovery.clear();
+                                if dns::is_dns_response(packet)
+                                    && consume_dns_inbound(&dns, &stats, packet)
+                                {
+                                    datagram = &[];
+                                    first_result = false;
+                                    continue;
+                                }
                                 tun_write(tun_fd, packet, &stats);
                                 datagram = &[];
                                 first_result = false;
@@ -309,6 +365,13 @@ fn wireguard_loop(
                             TunnResult::WriteToTunnelV6(packet, _) => {
                                 stats.established.store(true, Ordering::Relaxed);
                                 recovery.clear();
+                                if dns::is_dns_response(packet)
+                                    && consume_dns_inbound(&dns, &stats, packet)
+                                {
+                                    datagram = &[];
+                                    first_result = false;
+                                    continue;
+                                }
                                 tun_write(tun_fd, packet, &stats);
                                 datagram = &[];
                                 first_result = false;
@@ -365,6 +428,34 @@ fn wireguard_loop(
                 "WireGuard session expired and the handshake got no reply for {}s",
                 WIREGUARD_RECOVERY_TIMEOUT.as_secs()
             );
+        }
+
+        // Refresh names before their TTL runs out, so the next lookup for a
+        // name this app already used is answered instantly.
+        if last_refresh.elapsed() >= REFRESH_TICK {
+            last_refresh = Instant::now();
+            let now = Instant::now();
+            let queries = {
+                let mut cache = dns.lock().unwrap();
+                cache.expire(now);
+                let queries = cache.maybe_refresh(now);
+                stats.publish_dns(&cache);
+                queries
+            };
+            for query in queries {
+                match tunn.encapsulate(&query, &mut out) {
+                    TunnResult::WriteToNetwork(packet) => {
+                        inject_client_id(packet, reserved);
+                        udp_send(udp_fd, packet, peer, &stats);
+                    }
+                    TunnResult::Err(error) => {
+                        // A refresh query is best effort; the next lookup falls
+                        // back to the network instead of losing anything.
+                        logcat(&format!("dns: refresh encrypt failed {error:?}"));
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -431,8 +522,20 @@ fn udp_send(fd: i32, packet: &[u8], peer: SocketAddr, stats: &Stats) {
     }
 }
 
-fn tun_write(fd: i32, packet: &[u8], stats: &Stats) {
-    stats
+fn consume_dns_inbound(
+    dns: &Arc<Mutex<dns::DnsCache>>,
+    stats: &Stats,
+    packet: &[u8],
+) -> bool {
+    let mut cache = dns.lock().unwrap();
+    let consumed = cache.observe_inbound(packet, Instant::now());
+    if consumed {
+        stats.publish_dns(&cache);
+    }
+    consumed
+}
+
+fn tun_write(fd: i32, packet: &[u8], stats: &Stats) {    stats
         .rx_bytes
         .fetch_add(packet.len() as u64, Ordering::Relaxed);
     // The TUN fd is blocking; parking here would stop this loop from reading
@@ -561,6 +664,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
     reserved: JByteArray,
     peer_address: JString,
     peer_port: jint,
+    dns_resolvers: JString,
+    dns_local: JString,
+    dns_cache_enabled: jboolean,
 ) -> jlong {
     if tun_fd < 0 || udp_fd < 0 {
         return 0;
@@ -604,11 +710,17 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Stats::new());
+    let dns = Arc::new(Mutex::new(dns::DnsCache::new(
+        dns_cache_enabled != 0,
+        &read_string(&mut env, dns_resolvers).unwrap_or_default(),
+        &read_string(&mut env, dns_local).unwrap_or_default(),
+    )));
 
     let alive = Arc::new(AtomicBool::new(true));
     let last_error = Arc::new(Mutex::new(None));
     let thread_stop = stop.clone();
     let thread_stats = stats.clone();
+    let thread_dns = dns.clone();
     let thread_alive = alive.clone();
     let thread_error = last_error.clone();
     let spawned = thread::Builder::new()
@@ -622,6 +734,7 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
                 peer,
                 thread_stop,
                 thread_stats,
+                thread_dns,
             ) {
                 let message = format!("{error:?}");
                 logcat(&format!("wireguard: {message}"));
@@ -658,6 +771,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
     local_port: jint,
     sni: JString,
     endpoint_pub_key_pem: JString,
+    dns_resolvers: JString,
+    dns_local: JString,
+    dns_cache_enabled: jboolean,
 ) -> jlong {
     if tun_fd < 0 || udp_fd < 0 {
         return 0;
@@ -701,6 +817,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
         local,
         sni,
         endpoint_pub_key_pem,
+        dns_resolvers: read_string(&mut env, dns_resolvers).unwrap_or_default(),
+        dns_local: read_string(&mut env, dns_local).unwrap_or_default(),
+        dns_cache_enabled: dns_cache_enabled != 0,
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -815,8 +934,11 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
         cwnd_bytes,
         lost,
         retrans,
+        dns_hits,
+        dns_entries,
+        dns_refreshes,
     ) = if handle == 0 {
-        (0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     } else {
         let state = unsafe { &*(handle as *const Handle) };
         (
@@ -833,10 +955,13 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
             state.stats.cwnd_bytes.load(Ordering::Relaxed),
             state.stats.lost_packets.load(Ordering::Relaxed),
             state.stats.retrans_packets.load(Ordering::Relaxed),
+            state.stats.dns_hits.load(Ordering::Relaxed),
+            state.stats.dns_entries.load(Ordering::Relaxed),
+            state.stats.dns_refreshes.load(Ordering::Relaxed),
         )
     };
 
-    match env.new_long_array(13) {
+    match env.new_long_array(16) {
         Ok(array) => {
             let values = [
                 packets as jlong,
@@ -852,6 +977,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 cwnd_bytes as jlong,
                 lost as jlong,
                 retrans as jlong,
+                dns_hits as jlong,
+                dns_entries as jlong,
+                dns_refreshes as jlong,
             ];
             if env.set_long_array_region(&array, 0, &values).is_err() {
                 return std::ptr::null_mut();
