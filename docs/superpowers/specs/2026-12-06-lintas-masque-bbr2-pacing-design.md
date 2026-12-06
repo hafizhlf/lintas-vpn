@@ -48,6 +48,37 @@ sebagian gambar langsung, sebagian tertahan beberapa detik.
 Yang **tidak** diubah: kedalaman antrean DATAGRAM tetap 64 frame. Lihat bagian
 eksperimen di bawah.
 
+## Antrean penuh saat mengunggah
+
+1.0.27 memperbaiki arah unduh, tetapi arah unggah punya masalah sendiri yang
+baru terlihat saat diukur: ketika antrean DATAGRAM penuh, loop hanya menunggu
+2 ms lalu mencoba lagi. Pada unggahan 40 MB tercatat **8 191 deferral**, dan
+karena setiap deferral menunggu sampai 2 ms, sekitar 16 dari 20 detik unggahan
+habis untuk tidur — sementara ACK yang akan mengosongkan antrean justru
+menunggu di buffer socket tanpa dibaca.
+
+Perbaikannya: saat antrean penuh, loop sekarang **membaca socket** (dan mengirim
+paket yang sudah dilepas pacer) alih-alih tidur buta. Deferral pada unggahan yang
+sama turun dari 8 191 ke 1 284.
+
+Perlu dicatat: penurunan deferral itu **tidak** otomatis menaikkan throughput di
+emulator, karena emulator sendiri membatasi unggahan sekitar 16–24 Mbps untuk
+semua jalur. WireGuard juga mentok di angka yang sama, jadi angka itu tidak bisa
+dipakai untuk membandingkan transport.
+
+## Yang belum terbukti
+
+Laporan "unggah MASQUE jauh di bawah WireGuard" **tidak berhasil direproduksi**
+di emulator: pada kondisi bersih keduanya 16–24 Mbps, dan pada jalur yang dibuat
+lossy (1% loss, 60 ms) keduanya turun ke sekitar 1 Mbps — penurunan itu berasal
+dari TCP di dalam tunnel, bukan dari transport. Probe sementara pada loop
+menunjukkan pacer tidak pernah menahan paket (`gap=None`), cwnd sehat (51–62 KB),
+dan antrean wajar selama unggahan.
+
+Artinya penyebabnya kemungkinan ada di jalur nyata (ISP, rute ke endpoint
+MASQUE, atau perilaku jaringan seluler), bukan di loop. Untuk memastikannya
+diperlukan log `STATS` dari perangkat saat unggahan lambat terjadi.
+
 ## Eksperimen yang gagal (jangan diulang)
 
 Gagasan awalnya membatasi antrean berdasarkan congestion window yang hidup

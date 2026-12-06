@@ -39,11 +39,6 @@ const DRAIN_BATCH: usize = 64;
 /// as the pacer releases it and never becomes the bottleneck.
 const DGRAM_QUEUE_LEN: usize = 64;
 
-/// How long to sleep when the send queue is full. The TUN stays readable in
-/// that state, so returning to the main poll would spin at full speed; this
-/// waits for the socket instead and bounds the loop's idle cost.
-const QUEUE_FULL_WAIT: Duration = Duration::from_millis(2);
-
 /// How far ahead a packet may be scheduled before the loop actually waits for
 /// it, on top of quiche's own `max_release_into_future()` (1/8 RTT, clamped to
 /// 1–5 ms). Waiting less would wake once per packet and spend the time in
@@ -365,13 +360,15 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                     // first leaves it where it is and lets the kernel's own
                     // queue apply back-pressure to the app instead.
                     if conn.is_dgram_send_queue_full() {
-                        // The TUN stays readable while the queue is full, so
-                        // returning to poll() would spin. Wait briefly for the
-                        // send queue to drain or for the socket to have more,
-                        // whichever comes first, instead of burning a core.
-                        if !wait_any(&[config.udp_fd], QUEUE_FULL_WAIT) {
-                            stats.tx_deferred.fetch_add(1, Ordering::Relaxed);
-                        }
+                        // The queue only empties when quiche processes the ACKs
+                        // that release congestion-controlled data, so the wait
+                        // below has to serve the socket, not just sleep: a plain
+                        // 2 ms nap per blocked packet burned 8 191 × 2 ms, about
+                        // 16 of the 20 seconds an upload took, while the ACKs it
+                        // was waiting for sat unread in the socket buffer.
+                        stats.tx_deferred.fetch_add(1, Ordering::Relaxed);
+                        drain_socket(&mut conn, &config, &mut in_buf, &mut last_rx, &stats);
+                        flush(&mut conn, config.udp_fd, config.peer, &mut out)?;
                         break;
                     }
                     let n = unsafe {
@@ -431,26 +428,7 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
             if poll_fds[1].revents & libc::POLLIN != 0 {
                 // A bulk download delivers a burst of datagrams per wakeup;
                 // handling one per loop iteration leaves the rest queued.
-                let mut burst = 0u64;
-                for _ in 0..DRAIN_BATCH {
-                    let n = match recv_into(config.udp_fd, &mut in_buf) {
-                        Ok(n) => n,
-                        Err(_) => break,
-                    };
-                    burst += 1;
-                    stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
-                    let recv_info = quiche::RecvInfo {
-                        to: config.local,
-                        from: config.peer,
-                    };
-                    if conn.recv(&mut in_buf[..n], recv_info).is_ok() {
-                        last_rx = boottime();
-                    }
-                    if !readable(config.udp_fd) {
-                        break;
-                    }
-                }
-                stats.net_rx_burst.fetch_max(burst, Ordering::Relaxed);
+                drain_socket(&mut conn, &config, &mut in_buf, &mut last_rx, &stats);
             }
         }
 
@@ -636,6 +614,40 @@ fn poll_timeout(wait: Duration) -> i32 {
     micros.div_ceil(1000).min(i32::MAX as u128) as i32
 }
 
+/// Feeds every packet already waiting on the tunnel socket into quiche.
+///
+/// Used both on the normal readable path and while the DATAGRAM queue is full:
+/// in that state the queue only drains as ACKs arrive, so serving the socket is
+/// what makes progress instead of sleeping.
+fn drain_socket(
+    conn: &mut quiche::Connection,
+    config: &MasqueConfig,
+    in_buf: &mut [u8],
+    last_rx: &mut Duration,
+    stats: &Stats,
+) {
+    let mut burst = 0u64;
+    for _ in 0..DRAIN_BATCH {
+        let n = match recv_into(config.udp_fd, in_buf) {
+            Ok(n) => n,
+            Err(_) => break,
+        };
+        burst += 1;
+        stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
+        let recv_info = quiche::RecvInfo {
+            to: config.local,
+            from: config.peer,
+        };
+        if conn.recv(&mut in_buf[..n], recv_info).is_ok() {
+            *last_rx = boottime();
+        }
+        if !readable(config.udp_fd) {
+            break;
+        }
+    }
+    stats.net_rx_burst.fetch_max(burst, Ordering::Relaxed);
+}
+
 /// Non-blocking "is there more data?" check used to stop a drain batch before
 /// a blocking read would park the loop.
 fn readable(fd: i32) -> bool {
@@ -645,20 +657,6 @@ fn readable(fd: i32) -> bool {
         revents: 0,
     };
     unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
-}
-
-/// Waits up to `timeout` for any of `fds` to become readable.
-fn wait_any(fds: &[i32], timeout: Duration) -> bool {
-    let mut poll_fds: Vec<libc::pollfd> = fds
-        .iter()
-        .map(|&fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        })
-        .collect();
-    let timeout_ms = poll_timeout(timeout.min(MAX_POLL_WAIT));
-    unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, timeout_ms) > 0 }
 }
 
 fn wait_readable(fd: i32, timeout: Duration) -> bool {

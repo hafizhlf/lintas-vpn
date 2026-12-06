@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.28 - 2026-12-07
+
+- Stop idling while the DATAGRAM queue is full on an upload. The loop used to
+  sleep for up to 2 ms per blocked packet, and a 40 MB upload logged 8 191
+  deferrals: about 16 of its 20 seconds were spent waiting while the ACKs that
+  would drain the queue sat unread in the socket buffer. The loop now serves the
+  socket in that state instead. Deferrals on the same upload fell to 1 284.
+- This did not change upload throughput on the emulator, and that is expected:
+  the emulator caps uploads at roughly 16–24 Mbps on every path, WireGuard
+  included, so it cannot be used to compare the transports.
+- The reported gap ("MASQUE upload far below WireGuard") could not be
+  reproduced: on a clean path both measured 16–24 Mbps, and with 1% loss and
+  60 ms of added delay both fell to about 1 Mbps, which comes from TCP inside
+  the tunnel rather than from either transport. A temporary probe showed the
+  pacer never held a packet (`gap=None`), the window stayed healthy at 51–62 KB,
+  and the queue stayed shallow during an upload. Confirming the cause needs
+  `STATS` lines from the phone while the slow upload is happening.
+
 ## 1.0.27 - 2026-12-06
 
 - Switch the MASQUE congestion control from CUBIC to BBR2, and make the loop
