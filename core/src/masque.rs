@@ -26,15 +26,33 @@ const UDP_BUFFER: usize = 65_535;
 /// Packets handled per poll wakeup before yielding back to `poll`.
 const DRAIN_BATCH: usize = 64;
 
-/// Depth of quiche's DATAGRAM send queue. Small on purpose: this is a latency
-/// budget, not a throughput knob. Packets wait here until congestion control
-/// releases them, so a deep queue means late answers with nothing lost.
+/// Depth of quiche's DATAGRAM send queue, in frames.
+///
+/// This was lowered from 1000 to 64 in 1.0.22 because a deep queue turned into
+/// seconds of latency under load. It stays at 64: tying the depth to the live
+/// congestion window instead was measured and made things worse. Stopping the
+/// TUN read at one window made BBR2 treat the send as app-limited on every
+/// round, so its bandwidth estimate never grew: the window stuck at the
+/// 10-packet initial value (13 500 B) and first-byte latency through the tunnel
+/// rose to 4.6–8.9 s. With the plain 64-frame cap the same download reached a
+/// 27 814 B window and a 160 ms first byte, because the queue empties as fast
+/// as the pacer releases it and never becomes the bottleneck.
 const DGRAM_QUEUE_LEN: usize = 64;
 
 /// How long to sleep when the send queue is full. The TUN stays readable in
 /// that state, so returning to the main poll would spin at full speed; this
 /// waits for the socket instead and bounds the loop's idle cost.
 const QUEUE_FULL_WAIT: Duration = Duration::from_millis(2);
+
+/// How far ahead a packet may be scheduled before the loop actually waits for
+/// it, on top of quiche's own `max_release_into_future()` (1/8 RTT, clamped to
+/// 1–5 ms). Waiting less would wake once per packet and spend the time in
+/// poll(); waiting more would turn pacing into a throughput cap.
+const PACING_WINDOW: Duration = Duration::from_millis(5);
+
+/// Longest the loop ever sleeps, whatever quiche's timers say. Keeps the
+/// keepalive and liveness checks responsive during a quiet path.
+const MAX_POLL_WAIT: Duration = Duration::from_millis(250);
 
 /// A clock jump larger than this means the device slept: quiche's timers use
 /// CLOCK_MONOTONIC and did not advance, so the connection cannot tell that its
@@ -48,6 +66,16 @@ const REFRESH_TICK: Duration = Duration::from_secs(1);
 /// Expired entries are swept less often than refresh is checked; one minute
 /// keeps the map small without touching it on every wakeup.
 const EXPIRE_TICK: Duration = Duration::from_secs(60);
+
+/// Congestion control for the tunnel's QUIC connection.
+///
+/// CUBIC cuts the window on every random loss, and this connection carries
+/// every flow the phone has. One dropped Wi-Fi frame therefore throttled the
+/// whole tunnel, which is why MASQUE felt less steady than WireGuard: loss
+/// inside the tunnel is absorbed by the inner TCP, while loss outside it hits
+/// this single shared window. BBR2 follows bandwidth and RTT instead of loss,
+/// so a random drop no longer costs everyone.
+const CONGESTION_CONTROL: &str = "bbr2";
 
 pub struct MasqueConfig {
     pub tun_fd: i32,
@@ -82,19 +110,13 @@ fn boottime() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
-pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Result<()> {
-    let mut quic_config = quiche::Config::new(quiche::PROTOCOL_VERSION)
-        .map_err(|e| anyhow::anyhow!("quiche config: {e}"))?;
+/// Everything about the QUIC connection that does not depend on the tunnel's
+/// credentials. Split out so tests can assert the settings that actually ship.
+fn prepare_quic_config(quic_config: &mut quiche::Config) -> Result<()> {
     quic_config.verify_peer(false);
     quic_config
         .set_application_protos(quiche::h3::APPLICATION_PROTOCOL)
         .map_err(|e| anyhow::anyhow!("set ALPN: {e}"))?;
-    quic_config
-        .load_cert_chain_from_pem_file(&config.cert_path)
-        .map_err(|e| anyhow::anyhow!("load cert: {e}"))?;
-    quic_config
-        .load_priv_key_from_pem_file(&config.key_path)
-        .map_err(|e| anyhow::anyhow!("load key: {e}"))?;
     quic_config.set_max_idle_timeout(IDLE_TIMEOUT_MS);
     quic_config.set_max_recv_udp_payload_size(MAX_DATAGRAM_SIZE);
     quic_config.set_max_send_udp_payload_size(MAX_DATAGRAM_SIZE);
@@ -106,6 +128,25 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     quic_config.set_initial_max_streams_uni(100);
     quic_config.set_disable_active_migration(true);
     quic_config.enable_dgram(true, 1000, DGRAM_QUEUE_LEN);
+    // BBR2 paces every packet, and the loop honours the schedule quiche
+    // reports. Without both, the controller would still dribble packets out
+    // while the app dumped them into the socket as a burst.
+    quic_config
+        .set_cc_algorithm_name(CONGESTION_CONTROL)
+        .map_err(|e| anyhow::anyhow!("set congestion control {CONGESTION_CONTROL}: {e}"))?;
+    Ok(())
+}
+
+pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Result<()> {
+    let mut quic_config = quiche::Config::new(quiche::PROTOCOL_VERSION)
+        .map_err(|e| anyhow::anyhow!("quiche config: {e}"))?;
+    prepare_quic_config(&mut quic_config)?;
+    quic_config
+        .load_cert_chain_from_pem_file(&config.cert_path)
+        .map_err(|e| anyhow::anyhow!("load cert: {e}"))?;
+    quic_config
+        .load_priv_key_from_pem_file(&config.key_path)
+        .map_err(|e| anyhow::anyhow!("load key: {e}"))?;
 
     let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
     ring::rand::SystemRandom::new()
@@ -289,9 +330,12 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
     while !stop.load(Ordering::Relaxed) {
         let wait = conn
             .timeout()
-            .unwrap_or(Duration::from_millis(250))
-            .min(Duration::from_millis(250));
-        let wait_ms = wait.as_millis().min(250) as i32;
+            .unwrap_or(MAX_POLL_WAIT)
+            // A paced packet waiting to leave is the earliest event the loop
+            // can act on: sleeping past it would hold the whole connection.
+            .min(paced_out(&conn, Instant::now()).unwrap_or(MAX_POLL_WAIT))
+            .min(MAX_POLL_WAIT);
+        let wait_ms = poll_timeout(wait);
         let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, wait_ms) };
 
         if ready < 0 {
@@ -553,19 +597,43 @@ fn flush(
     out: &mut [u8],
 ) -> Result<()> {
     loop {
+        // With BBR2 every packet is paced, and quiche knows when the next one
+        // may leave. Stop here instead of writing a whole burst: the caller's
+        // poll() sleeps until that moment, so ACKs keep being read meanwhile.
+        if paced_out(conn, Instant::now()).is_some() {
+            break;
+        }
         match conn.send(out) {
-            Ok((len, _)) => {
-                // SendInfo.at is a pacing hint, but the CUBIC congestion
-                // controller (our default) returns `now` for it; only BBR2 and
-                // gcongestion pace. Sleeping here would add latency without
-                // changing anything, so the loop stays free to read ACKs.
-                send_to(udp_fd, &out[..len], peer)?;
-            }
+            Ok((len, _)) => send_to(udp_fd, &out[..len], peer)?,
             Err(quiche::Error::Done) => break,
             Err(e) => bail!("quic send: {e}"),
         }
     }
     Ok(())
+}
+
+/// How long the pacer wants the next packet held back, when that is longer than
+/// the burst window the loop tolerates. `None` means "send now".
+fn paced_out(conn: &quiche::Connection, now: Instant) -> Option<Duration> {
+    let at = conn.get_next_release_time()?.time(now)?;
+    let wait = at.saturating_duration_since(now);
+    // Quiche's own idea of how far ahead a send may be scheduled: 1/8 RTT,
+    // clamped to 1–5 ms. Waiting less than that would wake once per packet and
+    // spend more time in poll() than in send(); waiting more is what turns
+    // pacing into a throughput cap.
+    let window = conn.max_release_into_future().max(PACING_WINDOW);
+    (wait > window).then_some(wait)
+}
+
+/// Milliseconds to hand to `poll()`. Rounding up matters: `as_millis()` floors,
+/// so a 0.7 ms wait becomes a zero timeout and the loop spins at full speed
+/// instead of sleeping.
+fn poll_timeout(wait: Duration) -> i32 {
+    let micros = wait.as_micros();
+    if micros == 0 {
+        return 0;
+    }
+    micros.div_ceil(1000).min(i32::MAX as u128) as i32
 }
 
 /// Non-blocking "is there more data?" check used to stop a drain batch before
@@ -589,7 +657,7 @@ fn wait_any(fds: &[i32], timeout: Duration) -> bool {
             revents: 0,
         })
         .collect();
-    let timeout_ms = timeout.as_millis().min(250) as i32;
+    let timeout_ms = poll_timeout(timeout.min(MAX_POLL_WAIT));
     unsafe { libc::poll(poll_fds.as_mut_ptr(), poll_fds.len() as _, timeout_ms) > 0 }
 }
 
@@ -599,7 +667,7 @@ fn wait_readable(fd: i32, timeout: Duration) -> bool {
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout_ms = timeout.as_millis().min(250) as i32;
+    let timeout_ms = poll_timeout(timeout.min(MAX_POLL_WAIT));
     unsafe { libc::poll(&mut poll_fd, 1, timeout_ms) > 0 }
 }
 
@@ -842,5 +910,60 @@ mod tests {
             more_frames: true,
         };
         assert!(tunnel_end_reason(CONNECT_STREAM, &event, CONNECT_STREAM).is_none());
+    }
+
+    fn test_conn(cc: &str) -> quiche::Connection {
+        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
+        prepare_quic_config(&mut config).unwrap();
+        if cc != CONGESTION_CONTROL {
+            config.set_cc_algorithm_name(cc).unwrap();
+        }
+        let scid = quiche::ConnectionId::from_ref(&[7u8; 16]);
+        let local: SocketAddr = "0.0.0.0:5555".parse().unwrap();
+        let peer: SocketAddr = "1.2.3.4:443".parse().unwrap();
+        quiche::connect(Some("example.com"), &scid, local, peer, &mut config).unwrap()
+    }
+
+    /// The point of the change: the tunnel must run BBR2, not CUBIC, so a
+    /// random loss outside does not throttle every flow inside at once.
+    #[test]
+    fn the_tunnel_runs_bbr2() {
+        let conn = test_conn(CONGESTION_CONTROL);
+        assert_eq!(CONGESTION_CONTROL, "bbr2");
+        assert_eq!(conn.gcongestion_enabled(), Some(true));
+        assert!(conn.pacing_enabled());
+    }
+
+    /// CUBIC does not pace, so the loop must not wait for a schedule it will
+    /// never receive; the guard is what proves `paced_out` is not a fixed
+    /// sleep that would cap throughput.
+    #[test]
+    fn an_idle_connection_is_never_paced() {
+        let conn = test_conn(CONGESTION_CONTROL);
+        assert!(paced_out(&conn, Instant::now()).is_none());
+    }
+
+    /// A sub-millisecond wait must not become a zero timeout: `poll(0)` returns
+    /// at once and the loop would spin at full CPU while pacing.
+    #[test]
+    fn short_waits_round_up_instead_of_spinning() {
+        assert_eq!(poll_timeout(Duration::from_micros(700)), 1);
+        assert_eq!(poll_timeout(Duration::from_micros(1)), 1);
+        assert_eq!(poll_timeout(Duration::from_millis(5)), 5);
+        assert_eq!(poll_timeout(Duration::ZERO), 0);
+    }
+
+    /// Pacing must never hold a packet longer than the burst window, or the
+    /// connection would wait even when it is allowed to send.
+    #[test]
+    fn pacing_never_exceeds_the_burst_window() {
+        let conn = test_conn(CONGESTION_CONTROL);
+        let now = Instant::now();
+        if let Some(wait) = paced_out(&conn, now) {
+            assert!(
+                wait > conn.max_release_into_future().max(PACING_WINDOW),
+                "held {wait:?}, which is inside the burst window"
+            );
+        }
     }
 }

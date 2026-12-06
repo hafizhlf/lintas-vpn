@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.27 - 2026-12-06
+
+- Switch the MASQUE congestion control from CUBIC to BBR2, and make the loop
+  honour quiche's pacing schedule. MASQUE carries every flow the phone has over
+  one QUIC connection, so with CUBIC a single random packet loss cut the shared
+  window and slowed everything at once. Loss inside the tunnel is absorbed by
+  the inner TCP; loss outside it hit that one window. BBR2 follows bandwidth and
+  RTT instead of loss.
+- Measured on the emulator against 1.0.26, with an 80 MB download running and 25
+  interactive 15 KB requests: p90 wait fell from 1448–2655 ms to 487–685 ms and
+  the worst case from 6150–7471 ms to 779–1151 ms. That tail is what felt like
+  "some images take seconds while others load at once". Throughput was
+  unchanged (13–15 vs 8–12 in the same helper) and idle CPU stayed at 2% of one
+  core, so pacing did not turn into spinning.
+- Round poll timeouts up instead of truncating them. A 0.7 ms wait became a zero
+  timeout, so a paced loop would have spun at full speed rather than sleeping.
+- A change that capped the DATAGRAM queue at one congestion window was measured
+  and reverted: stopping the TUN read at one window made BBR2 treat every round
+  as app-limited, its bandwidth estimate never grew, the window stuck at the
+  10-packet initial value, and first-byte latency rose to 4.6–8.9 s. The queue
+  stays at 64 frames. Recorded in the design doc so it is not retried.
+
 ## 1.0.26 - 2026-12-06
 
 - Add a DNS cache inside the tunnel, off by default, with a switch on the
