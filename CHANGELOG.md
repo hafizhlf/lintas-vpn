@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.30 - 2026-12-07
+
+- Go back to CUBIC, the congestion control 1.0.25 ran and the last version
+  reported as smooth. BBR2 is still an experimental path inside quiche, and the
+  upload problem turned out to be the loss *threshold* rather than the
+  algorithm: with the threshold widened, CUBIC reaches the same figures. The
+  relaxed loss threshold from 1.0.29 stays, and so do the pacing and socket
+  handling.
+- Stop parsing every packet for DNS on the MASQUE path. Since 1.0.26 both
+  directions took the cache mutex and ran a DNS parse on the transport thread
+  for every packet, where WireGuard has always had a cheap guard. A bulk
+  transfer now pays a port comparison instead.
+- Measured against a 1.0.25 build from its tag, same emulator, alternating:
+
+  | Path | 1.0.25 | 1.0.30 |
+  |---|---|---|
+  | Clean, download 12 MB | 207–394 Mbps | 275–334 Mbps |
+  | Clean, upload 8 MB | 9 Mbps | 20 Mbps |
+  | 150 ms ± 20 ms, download | 87–126 Mbps | 92–104 Mbps |
+  | 150 ms ± 20 ms, upload | 3 Mbps | 3 Mbps |
+
+- Honest limit: uploads on the emulated jitter path stayed at 3 Mbps, and
+  WireGuard measured 2–3 Mbps on that same path, so the emulator caps uploads
+  there regardless of transport. The jitter benefit claimed in 1.0.29 could not
+  be demonstrated here and still needs confirmation on a real cellular network.
+
 ## 1.0.29 - 2026-12-07
 
 - Fix slow MASQUE uploads on cellular networks. With a mobile-like path in the

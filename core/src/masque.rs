@@ -8,7 +8,7 @@ use octets::{Octets, OctetsMut};
 use quiche::h3::NameValue;
 use ring::rand::SecureRandom;
 
-use crate::dns::DnsCache;
+use crate::dns::{self, DnsCache};
 use crate::Stats;
 
 const MAX_DATAGRAM_SIZE: usize = 1350;
@@ -64,13 +64,13 @@ const EXPIRE_TICK: Duration = Duration::from_secs(60);
 
 /// Congestion control for the tunnel's QUIC connection.
 ///
-/// CUBIC cuts the window on every random loss, and this connection carries
-/// every flow the phone has. One dropped Wi-Fi frame therefore throttled the
-/// whole tunnel, which is why MASQUE felt less steady than WireGuard: loss
-/// inside the tunnel is absorbed by the inner TCP, while loss outside it hits
-/// this single shared window. BBR2 follows bandwidth and RTT instead of loss,
-/// so a random drop no longer costs everyone.
-const CONGESTION_CONTROL: &str = "bbr2";
+/// Back to CUBIC, which is what 1.0.25 ran and the last version reported as
+/// smooth. BBR2 (1.0.27–1.0.30) is still an experimental path inside quiche,
+/// and the loss behaviour that hurt cellular uploads turned out to come from
+/// its loss *threshold*, not from the algorithm: widening that threshold fixed
+/// uploads under both algorithms (measured 4 Mbps → 9-13 Mbps with CUBIC too).
+/// Keeping CUBIC removes the experimental dependency for the same result.
+const CONGESTION_CONTROL: &str = "cubic";
 
 pub struct MasqueConfig {
     pub tun_fd: i32,
@@ -393,13 +393,20 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                         // A cached DNS answer goes straight back to the TUN
                         // instead of into the tunnel: it costs neither the
                         // resolver's latency nor a round trip through WARP.
-                        let cached = {
+                        //
+                        // The guard matters: without it every packet of a bulk
+                        // transfer would take the cache mutex and run a DNS
+                        // parse on the transport thread, which is pure overhead
+                        // for the 99% of packets that are not DNS at all.
+                        let cached = if dns::is_dns_query(packet) {
                             let mut cache = dns.lock().unwrap();
                             let reply = cache.intercept_outbound(packet, Instant::now());
                             if reply.is_some() {
                                 stats.publish_dns(&cache);
                             }
                             reply
+                        } else {
+                            None
                         };
                         if let Some(reply) = cached {
                             write_tun(config.tun_fd, &reply, &stats);
@@ -467,13 +474,17 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
                     if let Some(packet) = parse_datagram(datagram, flow_id) {
                         if validate_incoming(packet).is_ok() {
                             stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
-                            let consumed = {
+                            // Same guard as the outbound path: a download must
+                            // not take the cache mutex and parse every packet.
+                            let consumed = if dns::is_dns_response(packet) {
                                 let mut cache = dns.lock().unwrap();
                                 let consumed = cache.observe_inbound(packet, Instant::now());
                                 if consumed {
                                     stats.publish_dns(&cache);
                                 }
                                 consumed
+                            } else {
+                                false
                             };
                             if !consumed {
                                 write_tun(config.tun_fd, packet, &stats);
@@ -929,14 +940,14 @@ mod tests {
         quiche::connect(Some("example.com"), &scid, local, peer, &mut config).unwrap()
     }
 
-    /// The point of the change: the tunnel must run BBR2, not CUBIC, so a
-    /// random loss outside does not throttle every flow inside at once.
+    /// The tunnel runs CUBIC, the algorithm 1.0.25 used and the last version
+    /// reported as smooth. The upload fix is the relaxed loss threshold, not
+    /// the algorithm, so the experimental BBR2 path is not needed.
     #[test]
-    fn the_tunnel_runs_bbr2() {
+    fn the_tunnel_runs_cubic() {
         let conn = test_conn(CONGESTION_CONTROL);
-        assert_eq!(CONGESTION_CONTROL, "bbr2");
-        assert_eq!(conn.gcongestion_enabled(), Some(true));
-        assert!(conn.pacing_enabled());
+        assert_eq!(CONGESTION_CONTROL, "cubic");
+        assert_eq!(conn.gcongestion_enabled(), Some(false));
     }
 
     /// CUBIC does not pace, so the loop must not wait for a schedule it will

@@ -4,6 +4,44 @@ Tanggal: 2026-12-06, diperbarui 2026-12-07 (deteksi loss dengan jitter)
 Status: diimplementasikan; diverifikasi di emulator
 Target rilis: 1.0.27 (versionCode 37), 1.0.28 (38), 1.0.29 (39)
 
+## Masalah ketiga: "1.0.25 terasa paling lancar" (1.0.30)
+
+Pengguna melaporkan 1.0.25 adalah versi terakhir yang terasa sangat lancar, dan
+1.0.26–1.0.29 tidak menyamainya. Karena 1.0.25 adalah versi terakhir sebelum
+semua perubahan MASQUE, ini kemungkinan besar regresi.
+
+**Cara menguji:** 1.0.25 di-build dari tag-nya (versionCode dinaikkan agar bisa
+dipasang bergantian) lalu diukur bergantian dengan build baru di emulator yang
+sama, di dua jalur: bersih, dan 150 ms ± 20 ms.
+
+| Jalur | 1.0.25 | 1.0.30 |
+|---|---|---|
+| Bersih, unduh 12 MB | 207–394 Mbps | 275–334 Mbps |
+| Bersih, unggah 8 MB | 9 Mbps | 20 Mbps |
+| Jitter, unduh 12 MB | 87–126 Mbps | 92–104 Mbps |
+| Jitter, unggah 8 MB | 3 Mbps | 3 Mbps |
+
+Unduh setara. Unggah di jalur bersih dua kali lebih cepat. Unggah di jalur
+jitter sama-sama 3 Mbps.
+
+**Dua perubahan yang diambil:**
+
+1. **Kembali ke CUBIC** untuk jalur MASQUE, karena itu yang dipakai 1.0.25.
+   BBR2 di quiche masih eksperimental. Diagnostik pada 1.0.29 menemukan bahwa
+   penyebab unggah lambat adalah *ambang loss*, bukan algoritmanya — dengan
+   ambang dilebarkan, CUBIC mencapai angka yang sama. Relaksasi ambang tetap
+   dipertahankan.
+2. **Guard DNS per paket.** Sejak 1.0.26 jalur MASQUE mengambil mutex cache dan
+   mem-parse DNS untuk **setiap paket di kedua arah** di thread transport,
+   sementara WireGuard selalu punya guard murah (`is_dns_query`). Ini regresi
+   nyata: transfer besar membayar lock + parse per paket. Sekarang hanya
+   perbandingan port.
+
+**Batas kejujuran:** unggah di jalur jitter emulator tetap 3 Mbps, dan WireGuard
+juga 2–3 Mbps di jalur yang sama, jadi emulator membatasi unggah di sana untuk
+transport apa pun. Manfaat relaksasi loss dari 1.0.29 **belum terbukti** di sini
+dan masih perlu konfirmasi di jaringan seluler nyata.
+
 ## Masalah kedua: unggah lambat di jaringan seluler (1.0.29)
 
 Laporan pengguna: di jaringan seluler, unggah lewat MASQUE bisa turun sampai
