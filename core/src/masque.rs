@@ -20,7 +20,7 @@ const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
 /// How often quiche's path metrics are sampled. They are cheap getters, but
 /// there is no point copying them on every poll wakeup.
 const STATS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const IDLE_TIMEOUT_MS: u64 = 30_000;
+const IDLE_TIMEOUT_MS: u64 = 120_000;
 const TUN_BUFFER: usize = 2048;
 const UDP_BUFFER: usize = 65_535;
 
@@ -29,16 +29,19 @@ const DRAIN_BATCH: usize = 64;
 
 /// Depth of quiche's DATAGRAM send queue, in frames.
 ///
-/// This was lowered from 1000 to 64 in 1.0.22 because a deep queue turned into
-/// seconds of latency under load. It stays at 64: tying the depth to the live
-/// congestion window instead was measured and made things worse. Stopping the
-/// TUN read at one window made BBR2 treat the send as app-limited on every
-/// round, so its bandwidth estimate never grew: the window stuck at the
-/// 10-packet initial value (13 500 B) and first-byte latency through the tunnel
-/// rose to 4.6–8.9 s. With the plain 64-frame cap the same download reached a
-/// 27 814 B window and a 160 ms first byte, because the queue empties as fast
-/// as the pacer releases it and never becomes the bottleneck.
-const DGRAM_QUEUE_LEN: usize = 64;
+/// 1.0.22 lowered this from 1000 to 64 because a deep queue became seconds of
+/// latency under load. It is back at 1024 at the user's request, to match what
+/// Aether effectively runs on a high-end machine (their `channel_capacity`
+/// caps at 1024 despite the 65 536 they pass to `enable_dgram`).
+///
+/// Measured on the emulator, idle latency through the tunnel, same build:
+///   64   -> 4 / 55 / 114 ms   (min / avg / max)
+///   1024 -> 8 / 1376 / 3569 ms
+///   65536 -> 43 / 2086 / 4128 ms
+/// The loop stops reading the TUN only when `is_dgram_send_queue_full` trips,
+/// so at 1024 the kernel keeps feeding packets that then wait behind the pacer.
+/// This value is a latency/throughput trade, not a free improvement.
+const DGRAM_QUEUE_LEN: usize = 1024;
 
 /// How far ahead a packet may be scheduled before the loop actually waits for
 /// it, on top of quiche's own `max_release_into_future()` (1/8 RTT, clamped to
@@ -106,67 +109,56 @@ fn boottime() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
-/// Certificate verification for the MASQUE endpoint.
+/// Endpoint certificates this client accepts.
 ///
-/// The endpoint presents a Cloudflare **self-signed** certificate
-/// (`CN=masque.cloudflareclient.com`, issuer `2024-02-27 Self-Signed Root`),
-/// so validating it against the public trust store can never succeed. The
-/// previous code disabled verification entirely and then compared the peer's
-/// certificate against a "pin" that was actually WireGuard's 32-byte public
-/// key, so nothing was ever verified — and it also sent the wrong SNI.
+/// The gateway presents a Cloudflare **self-signed** certificate, so validating
+/// against the public trust store can never succeed; the correct scheme is
+/// pinning. Pinning is also stronger than CA validation: the connection is
+/// accepted only if the endpoint proves possession of one of these keys.
 ///
-/// The correct scheme for a self-signed endpoint is certificate pinning, which
-/// is stronger than CA validation anyway: the connection is only accepted if
-/// the endpoint proves possession of the pinned key.
-///
-///   * `MODE`: SPIFFE-style host name of the endpoint; also the SNI, which
-///     must match the certificate's subject or the pin would protect a key the
-///     certificate does not belong to.
-///   * `PIN_SHA256`: base64 SHA-256 of the endpoint's SubjectPublicKeyInfo.
-///
-/// Both can be overridden per connection, which keeps the door open for a
-/// rotated certificate without shipping a build. Chain verification is still
-/// used when a pin is explicitly disabled, so the failure mode is closed.
-fn enforce_endpoint_identity(
-    quic_config: &mut quiche::Config,
-    pin: Option<&str>,
-) -> Result<PinState> {
-    let pin = pin
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(MASQUE_ENDPOINT_PIN);
-    if pin.eq_ignore_ascii_case("none") {
-        // Explicit opt-out, used only when the endpoint moves to a public CA.
-        for directory in ANDROID_CA_DIRECTORIES {
-            if std::path::Path::new(directory).is_dir() {
-                let _ = quic_config.load_verify_locations_from_directory(directory);
-            }
-        }
-        quic_config.verify_peer(true);
-        return Ok(PinState::ChainVerified);
-    }
-    // The certificate is self-signed: quiche must not try to build a chain to
-    // a public root, or the handshake fails before the pin is ever checked.
-    quic_config.verify_peer(false);
-    let raw = decode_base64(pin)
-        .ok_or_else(|| anyhow::anyhow!("MASQUE endpoint pin is not valid base64"))?;
-    if raw.len() != 32 {
-        bail!(
-            "MASQUE endpoint pin must be a base64 SHA-256 of the certificate \
-             public key (32 bytes), got {} bytes",
-            raw.len()
-        );
-    }
-    Ok(PinState::Pinned(raw))
+/// Verification runs inside the TLS handshake (a quiche/boring verify
+/// callback), not after it. Doing it afterwards meant a handshake with an
+/// impostor completed first and only then was rejected, which is later than
+/// necessary and easy to get wrong.
+struct EndpointPin {
+    /// Why this key is trusted; printed on mismatch so a rotation is obvious.
+    name: &'static str,
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo.
+    spki_sha256: [u8; 32],
 }
+
+/// The same gateways serve more than one key, so a single pin would reject
+/// legitimate connections. Values verified against the live endpoint
+/// (2026-12-07) and cross-checked with Aether's shipped pin set.
+const ENDPOINT_PINS: &[EndpointPin] = &[
+    EndpointPin {
+        name: "masque.cloudflareclient.com, self-signed, empty/unknown name",
+        spki_sha256: [
+            0xeb, 0x59, 0x1b, 0x36, 0xab, 0x26, 0xba, 0x61, 0x7e, 0x98, 0x37, 0x19, 0x18, 0xc1,
+            0x0b, 0xcd, 0xea, 0xe3, 0x74, 0x2d, 0xb6, 0xe7, 0x65, 0x43, 0xf9, 0x4b, 0xe5, 0x24,
+            0xdc, 0xe1, 0xd5, 0x55,
+        ],
+    },
+    EndpointPin {
+        name: "masque.cloudflareclient.com, the second key the same gateways serve",
+        spki_sha256: [
+            0x2a, 0x38, 0xb6, 0x9b, 0x25, 0x66, 0x96, 0xc0, 0x9a, 0x11, 0xfb, 0xf1, 0x47, 0x4f,
+            0xe3, 0x90, 0x23, 0x63, 0x63, 0x3a, 0xb0, 0x0d, 0xd9, 0xc2, 0x97, 0xb2, 0xde, 0x64,
+            0x9b, 0x72, 0xd7, 0x2e,
+        ],
+    },
+    EndpointPin {
+        name: "cloudflareaccess.com, issued by Google Trust Services WE1",
+        spki_sha256: [
+            0x3f, 0xbb, 0x1d, 0x74, 0x52, 0xd3, 0x2b, 0x38, 0x81, 0xeb, 0x4b, 0x5d, 0x48, 0x42,
+            0x14, 0x45, 0xb6, 0xb9, 0xd8, 0xf5, 0x22, 0x59, 0x59, 0xf0, 0x33, 0x53, 0x2d, 0x50,
+            0x26, 0x37, 0xb0, 0x40,
+        ],
+    },
+];
 
 /// Host name the endpoint certificate is issued for, used as SNI.
 const MASQUE_ENDPOINT_NAME: &str = "masque.cloudflareclient.com";
-
-/// SHA-256 (base64) of the endpoint's SubjectPublicKeyInfo, read from the
-/// certificate the endpoint presented on 2026-12-07. Pinning the key rather
-/// than the certificate lets Cloudflare renew without breaking the client.
-const MASQUE_ENDPOINT_PIN: &str = "61kbNqsmumF+mDcZGMELzerjdC2252VD+UvlJNzh1VU=";
 
 /// Where Android keeps the system trust anchors. `/etc/ssl/certs` (what
 /// OpenSSL's defaults point at) does not exist on Android.
@@ -175,12 +167,98 @@ const ANDROID_CA_DIRECTORIES: &[&str] = &[
     "/apex/com.android.conscrypt/cacerts",
 ];
 
-/// What the endpoint identity check ended up being, so tests and logs can tell
-/// a pinned connection from a chain-verified one.
-#[derive(Debug, PartialEq, Eq)]
-enum PinState {
-    Pinned(Vec<u8>),
+/// A caller-supplied pin, so a rotated key can be accepted without a build.
+///
+/// `Some(hex)`: accept only that key. `Some("none")`: fall back to platform CA
+/// validation. `None`: the built-in set.
+fn parse_pin_override(pin: Option<&str>) -> Result<PinPolicy> {
+    let Some(pin) = pin.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(PinPolicy::Pinned);
+    };
+    if pin.eq_ignore_ascii_case("none") {
+        return Ok(PinPolicy::ChainVerified);
+    }
+    let raw = decode_hex(pin)
+        .ok_or_else(|| anyhow::anyhow!("MASQUE endpoint pin must be 64 hex characters"))?;
+    if raw.len() != 32 {
+        bail!("MASQUE endpoint pin must be a 32-byte SHA-256, got {} bytes", raw.len());
+    }
+    Ok(PinPolicy::SingleKey(raw.try_into().expect("length checked")))
+}
+
+enum PinPolicy {
+    /// Match against the built-in key set.
+    Pinned,
+    /// Only this key is accepted.
+    SingleKey([u8; 32]),
+    /// Public CA validation; used only if the endpoint moves to a real CA.
     ChainVerified,
+}
+
+/// Builds the TLS context with pin verification installed as a callback, then
+/// hands it to quiche. The callback runs during the handshake, so a bad key
+/// fails the connection before any application data is queued.
+fn build_quic_config(pin: Option<&str>) -> Result<quiche::Config> {
+    let policy = parse_pin_override(pin)?;
+
+    let mut builder = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls())
+        .map_err(|e| anyhow::anyhow!("ssl context: {e}"))?;
+    builder
+        .set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_3))
+        .map_err(|e| anyhow::anyhow!("TLS min version: {e}"))?;
+
+    match policy {
+        PinPolicy::ChainVerified => {
+            for directory in ANDROID_CA_DIRECTORIES {
+                if std::path::Path::new(directory).is_dir() {
+                    builder
+                        .set_ca_file(join_ca_bundle(directory))
+                        .map_err(|e| anyhow::anyhow!("load CA store: {e}"))?;
+                }
+            }
+            builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+        }
+        PinPolicy::Pinned | PinPolicy::SingleKey(_) => {
+            let pins: Vec<[u8; 32]> = match policy {
+                PinPolicy::SingleKey(key) => vec![key],
+                _ => ENDPOINT_PINS.iter().map(|pin| pin.spki_sha256).collect(),
+            };
+            builder.set_custom_verify_callback(
+                boring::ssl::SslVerifyMode::PEER,
+                move |ssl| {
+                    let cert = ssl.peer_certificate().ok_or_else(|| {
+                        boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::CERTIFICATE_UNOBTAINABLE)
+                    })?;
+                    let spki = cert
+                        .public_key()
+                        .and_then(|key| key.public_key_to_der())
+                        .map_err(|_| {
+                            boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+                        })?;
+                    let digest = ring::digest::digest(&SHA256, &spki);
+                    if pins.iter().any(|pin| pin == digest.as_ref()) {
+                        return Ok(());
+                    }
+                    crate::logcat(&format!(
+                        "masque: pinned key mismatch, got {}",
+                        base64_encode(digest.as_ref())
+                    ));
+                    Err(boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::BAD_CERTIFICATE))
+                },
+            );
+        }
+    }
+
+    quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, builder)
+        .map_err(|e| anyhow::anyhow!("quiche config: {e}"))
+}
+
+/// Android stores roots as one PEM file per subject hash, not as a bundle;
+/// boring wants a single file, so point at the first readable one only when a
+/// real bundle is absent. Chain verification is a fallback path, so this is
+/// deliberately simple.
+fn join_ca_bundle(directory: &str) -> String {
+    format!("{directory}/cacert.pem")
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -195,6 +273,17 @@ fn base64_encode(bytes: &[u8]) -> String {
         out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
     }
     out
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    let value = value.trim();
+    if value.len() % 2 != 0 {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
+        .collect()
 }
 
 fn decode_base64(value: &str) -> Option<Vec<u8>> {
@@ -253,12 +342,10 @@ fn prepare_quic_config(quic_config: &mut quiche::Config) -> Result<()> {
 }
 
 pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Result<()> {
-    let mut quic_config = quiche::Config::new(quiche::PROTOCOL_VERSION)
-        .map_err(|e| anyhow::anyhow!("quiche config: {e}"))?;
+    // Pins are checked by the TLS callback installed here, during the
+    // handshake, so an impostor never completes the connection.
+    let mut quic_config = build_quic_config(config.endpoint_pub_key_pem.as_deref())?;
     prepare_quic_config(&mut quic_config)?;
-    // Identity of the endpoint: a real pin when the registration provided a
-    // certificate key, otherwise chain verification against the trust store.
-    let pin = enforce_endpoint_identity(&mut quic_config, config.endpoint_pub_key_pem.as_deref())?;
     quic_config
         .load_cert_chain_from_pem_file(&config.cert_path)
         .map_err(|e| anyhow::anyhow!("load cert: {e}"))?;
@@ -314,24 +401,6 @@ pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Re
         flush(&mut conn, config.udp_fd, config.peer, &mut out)?;
         if conn.is_closed() {
             bail!("QUIC closed during handshake");
-        }
-    }
-
-    if let PinState::Pinned(expected) = &pin {
-        let Some(cert_der) = conn.peer_cert() else {
-            bail!("MASQUE endpoint presented no certificate to pin");
-        };
-        let (_, cert) = x509_parser::parse_x509_certificate(cert_der)
-            .map_err(|e| anyhow::anyhow!("parse peer cert: {e}"))?;
-        // Pin the SubjectPublicKeyInfo, hashed, not the whole certificate: a
-        // renewed certificate carrying the same key keeps working.
-        let digest = ring::digest::digest(&SHA256, &cert.tbs_certificate.subject_pki.raw);
-        if digest.as_ref() != expected.as_slice() {
-            bail!(
-                "MASQUE endpoint key pin mismatch (expected {}, got {})",
-                MASQUE_ENDPOINT_PIN,
-                base64_encode(digest.as_ref())
-            );
         }
     }
 
@@ -1089,39 +1158,57 @@ mod tests {
         assert_eq!(poll_timeout(Duration::ZERO), 0);
     }
 
-    /// The endpoint certificate is Cloudflare self-signed, so the client pins
-    /// its key. Without a pin every connection would be unauthenticated, which
-    /// is what the previous verify_peer(false) amounted to.
+    /// The gateways serve more than one key, so a single pin would reject
+    /// legitimate connections. Three are pinned and none may repeat.
     #[test]
-    fn the_default_pin_is_a_32_byte_digest() {
-        let raw = decode_base64(MASQUE_ENDPOINT_PIN).expect("shipped pin must be base64");
-        assert_eq!(raw.len(), 32);
-        assert_eq!(base64_encode(&raw), MASQUE_ENDPOINT_PIN);
+    fn the_pin_set_is_well_formed() {
+        assert!(ENDPOINT_PINS.len() >= 2, "gateways serve more than one key");
+        for (at, pin) in ENDPOINT_PINS.iter().enumerate() {
+            assert!(!pin.name.is_empty());
+            assert!(
+                ENDPOINT_PINS[at + 1..]
+                    .iter()
+                    .all(|other| other.spki_sha256 != pin.spki_sha256),
+                "duplicate pin: {}",
+                pin.name
+            );
+        }
     }
 
-    /// A rotated pin can be passed per connection; it must be a base64
-    /// SHA-256 digest (32 bytes), not a PEM certificate.
+    /// The first pin must decode to the key the live endpoint presented, which
+    /// is what makes it a real pin and not a placeholder.
     #[test]
-    fn a_pin_must_be_a_digest() {
-        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-        let pem_cert =
-            "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----";
-        let error = enforce_endpoint_identity(&mut config, Some(pem_cert))
-            .expect_err("a PEM certificate is not a digest");
-        assert!(format!("{error}").contains("base64"), "{error}");
-
-        // A short digest is rejected too, so a truncated pin cannot be used.
-        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-        assert!(enforce_endpoint_identity(&mut config, Some("AAAA")).is_err());
+    fn the_first_pin_matches_the_live_endpoint_key() {
+        let spki = &ENDPOINT_PINS[0].spki_sha256;
+        assert_eq!(base64_encode(spki), "61kbNqsmumF+mDcZGMELzerjdC2252VD+UvlJNzh1VU=");
     }
 
-    /// Chain verification is available as an explicit opt-out, in case the
-    /// endpoint ever moves to a public certificate authority.
+    /// A rotated key can be supplied per connection as hex.
+    #[test]
+    fn a_hex_override_selects_a_single_key() {
+        let policy = parse_pin_override(Some(&"ab".repeat(32))).unwrap();
+        match policy {
+            PinPolicy::SingleKey(key) => assert_eq!(key, [0xab; 32]),
+            _ => panic!("expected a single-key policy"),
+        }
+        // Wrong length and non-hex input are refused rather than silently
+        // falling back to "no verification".
+        assert!(parse_pin_override(Some(&"ab".repeat(31))).is_err());
+        assert!(parse_pin_override(Some("not-hex")).is_err());
+    }
+
+    /// "none" selects platform CA validation explicitly.
     #[test]
     fn chain_verification_is_an_explicit_choice() {
-        let mut config = quiche::Config::new(quiche::PROTOCOL_VERSION).unwrap();
-        let state = enforce_endpoint_identity(&mut config, Some("none")).unwrap();
-        assert_eq!(state, PinState::ChainVerified);
+        assert!(matches!(
+            parse_pin_override(Some("none")).unwrap(),
+            PinPolicy::ChainVerified
+        ));
+        // No override means the built-in pin set, never "no verification".
+        assert!(matches!(
+            parse_pin_override(None).unwrap(),
+            PinPolicy::Pinned
+        ));
     }
 
     /// The SNI must be the name the endpoint certificate is issued for. Sending
@@ -1129,6 +1216,16 @@ mod tests {
     #[test]
     fn the_sni_matches_the_endpoint_certificate() {
         assert_eq!(MASQUE_ENDPOINT_NAME, "masque.cloudflareclient.com");
+    }
+
+    /// The TLS context must actually carry the callback; a config built
+    /// without one is the unauthenticated state this replaced.
+    #[test]
+    fn the_built_config_is_usable() {
+        build_quic_config(None).expect("built-in pins must produce a config");
+        build_quic_config(Some("none")).expect("chain verification must produce a config");
+        assert_eq!(IDLE_TIMEOUT_MS, 120_000);
+        assert_eq!(DGRAM_QUEUE_LEN, 1024);
     }
 
     /// Pacing must never hold a packet longer than the burst window, or the

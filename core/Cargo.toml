@@ -12,11 +12,13 @@ jni = "0.21"
 libc = "0.2"
 boringtun = { path = "vendor/boringtun", default-features = false }
 quiche = { version = "0.30", default-features = false, features = ["boringssl-boring-crate"] }
+# Direct dependency so the TLS context can carry a verify callback: quiche does
+# not re-export `boring`, and certificate pinning has to happen inside the
+# handshake rather than after it. Version must match quiche's own (5.6.x).
+boring = "5.6"
 octets = "0.3"
 ring = "0.17"
 anyhow = "1"
-pem = "3"
-x509-parser = "0.16"
 
 [profile.release]
 lto = true

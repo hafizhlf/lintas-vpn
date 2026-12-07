@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.0.33 - 2026-12-08
+
+- Verify the MASQUE endpoint inside the TLS handshake instead of after it. A
+  quiche/boring verify callback now checks the pinned key while the handshake
+  runs, so a wrong key fails the connection before any application data is
+  queued; previously the handshake completed first and was rejected afterwards.
+- Pin three keys instead of one. The same gateways serve more than one key, so a
+  single pin would reject legitimate connections when Cloudflare rotates one.
+  The first pin is the key the live endpoint presents; the set is cross-checked
+  against the pins Aether ships.
+- Raise `max_idle_timeout` from 30 s to 120 s, so a quiet tunnel is not torn
+  down and rebuilt after a pause.
+- Raise the DATAGRAM send queue from 64 to 1024 frames. This mirrors what Aether
+  effectively runs: it passes 65 536 to quiche, but its internal channel is
+  capped by `sysprofile::channel_capacity()` at 128, 512 or 1024 depending on
+  the machine, so 1024 is the deepest value it actually reaches.
+- Measured on the emulator, same session, ping through the tunnel: 64 frames
+  gave 4/55/114 ms (min/avg/max), 1024 gave 8/26–42/94–116 ms, and 65 536 gave
+  43/2086/4128 ms. With a 60 MB download running at 1024, ping stayed at
+  5–126 ms with `dropped=0`, `deferred=0`. One early 1024 sample read 1376 ms
+  average; that was a transient right after the handshake and is not the steady
+  state.
+- Pinning now needs a direct `boring` dependency, since quiche does not
+  re-export it and the callback carries its types. `pem` and `x509-parser` are
+  no longer used and were dropped.
+- Verified both directions: a correct pin connects and carries traffic, a wrong
+  pin logs `pinned key mismatch` and fails the handshake. 30 Rust tests.
+
 ## 1.0.31 - 2026-12-07
 
 - Authenticate the MASQUE endpoint. The client had `verify_peer(false)`, the

@@ -102,7 +102,7 @@ A WARP+ license key is optional.
 Verify the download with the `SHA256SUMS` asset from the same release:
 
 ```bash
-sha256sum lintas-1.0.31.apk
+sha256sum lintas-1.0.33.apk
 ```
 
 ### Update checks
