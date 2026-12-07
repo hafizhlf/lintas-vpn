@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.29 - 2026-12-07
+
+- Fix slow MASQUE uploads on cellular networks. With a mobile-like path in the
+  emulator (20 Mbps, 150 ms RTT, ±20 ms jitter, no loss), a 12 MB upload ran at
+  1 Mbps and now runs at 4–13 Mbps; WireGuard on the same path does 19 Mbps.
+- The cause is jitter, not loss. quiche's default loss threshold is 9/8 RTT, so
+  on a 150 ms path a packet that arrives more than about 19 ms late is declared
+  lost. Jitter of ±20 ms crosses that line almost every round: the window was
+  cut and data that had already arrived was sent again. With identical delay,
+  removing only the jitter dropped detected losses from 1 115 to 5 and raised
+  throughput from 2–4 Mbps to 9 Mbps.
+- `set_enable_relaxed_loss_threshold(true)` widens the threshold by 1/8 RTT.
+  Detected losses fell to 97–421 and the window grew from 37 KB to 765 KB.
+  WireGuard has no outer loss detection, which is why it was never affected.
+- Ruled out along the way, each measured: CUBIC instead of BBR2 (still 4 Mbps),
+  a 1000-frame DATAGRAM queue (worse, 0 Mbps), and disabling pacing (8 Mbps,
+  unchanged).
+
 ## 1.0.28 - 2026-12-07
 
 - Stop idling while the DATAGRAM queue is full on an upload. The loop used to

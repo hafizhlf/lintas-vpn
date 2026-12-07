@@ -122,6 +122,13 @@ fn prepare_quic_config(quic_config: &mut quiche::Config) -> Result<()> {
     quic_config.set_initial_max_streams_bidi(100);
     quic_config.set_initial_max_streams_uni(100);
     quic_config.set_disable_active_migration(true);
+    // A cellular uplink delivers packets with ±20 ms of jitter, which is more
+    // than the default 9/8 RTT loss threshold. quiche then declares reordered
+    // packets lost, shrinks the window and retransmits data that was merely
+    // late: measured on a 150 ms ± 20 ms path, an upload logged 1115 losses
+    // while a jitter-free path of the same delay logged 5. Relaxing the
+    // threshold by 1/8 RTT removes the false positives.
+    quic_config.set_enable_relaxed_loss_threshold(true);
     quic_config.enable_dgram(true, 1000, DGRAM_QUEUE_LEN);
     // BBR2 paces every packet, and the loop honours the schedule quiche
     // reports. Without both, the controller would still dribble packets out

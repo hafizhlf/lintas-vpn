@@ -1,10 +1,46 @@
 # Lintas — MASQUE: BBR2 dan pacing
 
-Tanggal: 2026-12-06
+Tanggal: 2026-12-06, diperbarui 2026-12-07 (deteksi loss dengan jitter)
 Status: diimplementasikan; diverifikasi di emulator
-Target rilis: 1.0.27 (versionCode 37)
+Target rilis: 1.0.27 (versionCode 37), 1.0.28 (38), 1.0.29 (39)
 
-## Masalah
+## Masalah kedua: unggah lambat di jaringan seluler (1.0.29)
+
+Laporan pengguna: di jaringan seluler, unggah lewat MASQUE bisa turun sampai
+1 Mbps sementara WireGuard di jaringan yang sama normal.
+
+**Berhasil direproduksi.** Dengan emulator diberi jaringan menyerupai seluler
+(20 Mbps, RTT 150 ms, jitter ±20 ms, tanpa loss) hasil unggah 12 MB:
+
+| Build | Throughput | cwnd |
+|---|---|---|
+| 1.0.28 | 1 Mbps (80 s) | 37 KB |
+| 1.0.29 | 4–13 Mbps (7,6–21 s) | 765 KB |
+| WireGuard, jalur sama | 19 Mbps | — |
+
+**Penyebabnya jitter, bukan loss.** Pengukuran berpasangan memisahkannya:
+
+| Jalur | Loss terdeteksi | Throughput |
+|---|---|---|
+| delay 150 ms, tanpa jitter | 5 | 9 Mbps |
+| delay 150 ms + jitter 20 ms | 1 115 | 2–4 Mbps |
+
+Dengan delay yang sama persis, hanya jitter yang mengubah hasil. Deteksi loss
+quiche memakai ambang 9/8 RTT; pada RTT 150 ms itu berarti paket yang datang
+lebih dari ~19 ms terlambat dianggap hilang. Jitter ±20 ms melewati ambang itu
+hampir setiap round, sehingga paket yang hanya terlambat dinyatakan loss, window
+dipotong, dan data yang sebenarnya sudah tiba dikirim ulang. WireGuard tidak
+punya deteksi loss di jalur luar, jadi tidak terpengaruh.
+
+**Perbaikannya** `set_enable_relaxed_loss_threshold(true)`: ambang loss
+dilonggarkan 1/8 RTT, sehingga paket yang terlambat tidak lagi dianggap hilang.
+Loss terdeteksi turun dari 1 115 ke 97–421 dan cwnd tumbuh dari 37 KB ke 765 KB.
+
+**Yang tidak berpengaruh** (sudah diuji): mengganti BBR2 ke CUBIC (tetap 4 Mbps),
+memperdalam antrean DATAGRAM ke 1000 frame (justru 0 Mbps), dan mematikan pacing
+(8 Mbps, sama saja). Semuanya dicoba sebelum penyebab sebenarnya ditemukan.
+
+## Masalah pertama: ekor latensi saat mengunduh (1.0.27)
 
 Laporan pengguna: halaman yang sama terasa lebih lancar lewat WireGuard daripada
 MASQUE. Beberapa gambar butuh beberapa detik untuk muncul, sementara gambar lain
