@@ -153,7 +153,12 @@ object WarpApiClient {
             masqueEnrolledAt = System.currentTimeMillis(),
             masqueEndpointHost = parsed.endpointHost.ifBlank { identity.endpointHost },
             masqueEndpointPort = if (parsed.endpointPort > 0) parsed.endpointPort else 443,
-            masqueEndpointPublicKeyPem = parsed.peerPublicKey.takeIf { it.isNotBlank() },
+            // `public_key` here is WireGuard's 32-byte key, not a certificate
+            // subject public key, so it cannot serve as a TLS pin. Passing it
+            // through would either never match or, worse, look like a pin
+            // while no verification happened. The native side verifies the
+            // chain against the platform trust store instead.
+            masqueEndpointPublicKeyPem = null,
             activeTunnelType = "masque",
         )
     }

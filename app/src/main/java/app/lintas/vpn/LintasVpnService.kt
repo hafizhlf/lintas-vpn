@@ -515,7 +515,10 @@ class LintasVpnService : VpnService() {
             socket.localAddress.hostAddress.orEmpty(),
             socket.localPort,
             MASQUE_SNI,
-            identity.masqueEndpointPublicKeyPem.orEmpty(),
+            // Empty means "use the built-in pin"; the native side documents
+            // the value it expects. The registration API's `public_key` is
+            // WireGuard's key and must not be passed here.
+            "",
             dnsCacheResolvers(),
             tunLocalAddress(),
             VpnPreferences.loadDnsCache(this),
@@ -1472,7 +1475,7 @@ class LintasVpnService : VpnService() {
         const val ACTION_PROBE = "app.lintas.action.PROBE"
         const val EXTRA_PROTOCOL = "app.lintas.extra.PROTOCOL"
         private const val TAG = "LintasVpn"
-        private const val MASQUE_SNI = "consumer-masque.cloudflareclient.com"
+        private const val MASQUE_SNI = "masque.cloudflareclient.com"
         private const val CHANNEL_ID = "lintas_vpn"
         private const val NOTIFICATION_ID = 1
         private const val RECONNECT_DEBOUNCE_MS = 1200L

@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.0.31 - 2026-12-07
+
+- Authenticate the MASQUE endpoint. The client had `verify_peer(false)`, the
+  same setting quiche's example ships with a warning not to use in production,
+  and the "pin" beside it could never match: the WARP registration returns
+  WireGuard's 32-byte public key in `public_key`, while the check compared it
+  against a certificate's SubjectPublicKeyInfo. Nothing was verified at all,
+  which would let anyone able to intercept UDP/443 impersonate the endpoint.
+- The endpoint certificate is Cloudflare **self-signed**, so CA validation can
+  never succeed and pinning is the correct scheme. The client now pins the
+  SPKI SHA-256 and refuses the tunnel on any mismatch.
+- Fixed the SNI at the same time: it sent
+  `consumer-masque.cloudflareclient.com` while the certificate is issued for
+  `masque.cloudflareclient.com`. Pinning a key under a name the certificate was
+  not issued for would protect the wrong key.
+- Verified both ways on the emulator: the real certificate connects and carries
+  traffic (3/3 pings), and a deliberately wrong pin is rejected with the
+  endpoint's actual digest in the log.
+- `none` can be passed as the pin to fall back to platform CA verification, and
+  the Android root store directories are loaded for that path (OpenSSL's
+  defaults point at `/etc/ssl/certs`, which does not exist on Android).
+
 ## 1.0.30 - 2026-12-07
 
 - Go back to CUBIC, the congestion control 1.0.25 ran and the last version
