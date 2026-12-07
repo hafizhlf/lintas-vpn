@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+- Compile with the Android 17 SDK: `compileSdk` 37.1, `targetSdk` 37, build
+  tools 37.0.0. The Compose 1.13 libraries are built against 37.1, so
+  `compileSdkMinor = 1` is required; without it the AAR metadata check fails
+  and suggests 37.2 as if it were the minimum.
+- Move to AGP 9.4.1 and Gradle 9.8.1. AGP 9 has built-in Kotlin, so the
+  `org.jetbrains.kotlin.android` plugin is gone and `kotlinOptions` became
+  `kotlin.compilerOptions`. 9.4.1 and 9.8.1 are the newest versions Kotlin 2.5.0
+  is documented as fully supporting; AGP 9.5 requires Gradle 9.6 or newer,
+  which is fine, but KGP 2.5.0 lists AGP support only up to 9.4.1.
+- Kotlin 2.1.21 to 2.5.0.
+- BouncyCastle 1.80 to 1.87. 1.80 is inside the affected range of
+  CVE-2026-8763 (critical) and CVE-2026-13506 (high); both are fixed in 1.85.
+  The 1.85+ jars each ship `META-INF/LICENSE.md`, `NOTICE.md` and HTML copies,
+  which collide at merge, so packaging excludes them.
+- OkHttp 4.12.0 to 5.5.1. No source changes: the `Dns` override still
+  compiles, and `body` stays nullable.
+- AndroidX: core-ktx 1.19.1, activity-compose 1.13.0, lifecycle 2.11.1,
+  Compose BOM 2026.12.00 (Compose UI 1.13.1, Material3 1.5.0),
+  kotlinx-coroutines 1.11.0.
+- `jni` 0.21 to 0.22. This is a breaking release: `JNIEnv` became
+  `EnvUnowned` for native method arguments, and the env-dependent array and
+  string accessors moved onto the reference types. The seven JNI entry points
+  now open the frame with `with_env` and resolve through
+  `ThrowRuntimeExAndDefault`; `jboolean` maps to a real `bool`. The exported
+  symbol names are unchanged, so `NativeCore.java` needed no edits.
+- Rust: anyhow 1.0.105, cc 1.13.0, memchr 2.8.4. `libc` stays at 0.2.189
+  because `clang-sys` (through `boring-sys`) caps it below 0.2.190.
+- Verified on the emulator: MASQUE handshake, ping 0% loss, and a WireGuard
+  handshake, both on the new JNI bindings. 30 Rust tests, 79 Kotlin tests, lint
+  clean.
+
 ## 1.0.33 - 2026-12-08
 
 - Verify the MASQUE endpoint inside the TLS handshake instead of after it. A

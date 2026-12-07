@@ -8,9 +8,9 @@ use anyhow::{anyhow, bail, Result};
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use jni::objects::{JByteArray, JClass, JString};
+use jni::objects::{JByteArray, JClass, JLongArray, JString};
 use jni::sys::{jboolean, jint, jlong, jlongArray, jstring};
-use jni::JNIEnv;
+use jni::EnvUnowned;
 
 mod dns;
 mod masque;
@@ -601,26 +601,26 @@ fn logcat(message: &str) {
     }
 }
 
-fn read_string(env: &mut JNIEnv, value: JString) -> Option<String> {
-    env.get_string(&value).ok().map(|text| text.into())
+fn read_string(env: &mut jni::Env, value: JString) -> Option<String> {
+    value.try_to_string(env).ok()
 }
 
-fn read_bytes(env: &JNIEnv, array: JByteArray) -> Vec<u8> {
-    let length = env.get_array_length(&array).unwrap_or(0) as usize;
+fn read_bytes(env: &jni::Env, array: JByteArray) -> Vec<u8> {
+    let length = array.len(env).unwrap_or(0);
     if length == 0 {
         return Vec::new();
     }
     let mut buffer = vec![0i8; length];
-    if env.get_byte_array_region(&array, 0, &mut buffer).is_err() {
+    if array.get_region(env, 0, &mut buffer).is_err() {
         return Vec::new();
     }
     buffer.into_iter().map(|value| value as u8).collect()
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_start(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_start<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     tun_fd: jint,
 ) -> jlong {
     if tun_fd < 0 {
@@ -654,9 +654,42 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_start(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    tun_fd: jint,
+    udp_fd: jint,
+    private_key: JByteArray<'local>,
+    peer_public_key: JByteArray<'local>,
+    reserved: JByteArray<'local>,
+    peer_address: JString<'local>,
+    peer_port: jint,
+    dns_resolvers: JString<'local>,
+    dns_local: JString<'local>,
+    dns_cache_enabled: bool,
+) -> jlong {
+    unowned
+        .with_env(|env| -> Result<jlong, jni::errors::Error> {
+            Ok(start_wireguard(
+                env,
+                tun_fd,
+                udp_fd,
+                private_key,
+                peer_public_key,
+                reserved,
+                peer_address,
+                peer_port,
+                dns_resolvers,
+                dns_local,
+                dns_cache_enabled,
+            ))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_wireguard(
+    env: &mut jni::Env,
     tun_fd: jint,
     udp_fd: jint,
     private_key: JByteArray,
@@ -666,23 +699,22 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
     peer_port: jint,
     dns_resolvers: JString,
     dns_local: JString,
-    dns_cache_enabled: jboolean,
+    dns_cache_enabled: bool,
 ) -> jlong {
     if tun_fd < 0 || udp_fd < 0 {
         return 0;
     }
 
-    let private_bytes = read_bytes(&env, private_key);
-    let peer_bytes = read_bytes(&env, peer_public_key);
-    let reserved_bytes = read_bytes(&env, reserved);
+    let private_bytes = read_bytes(env, private_key);
+    let peer_bytes = read_bytes(env, peer_public_key);
+    let reserved_bytes = read_bytes(env, reserved);
 
     if private_bytes.len() != 32 || peer_bytes.len() != 32 {
         return 0;
     }
 
-    let peer_host: String = match env.get_string(&peer_address) {
-        Ok(value) => value.into(),
-        Err(_) => return 0,
+    let Some(peer_host) = read_string(env, peer_address) else {
+        return 0;
     };
     let peer_ip: IpAddr = match peer_host.parse() {
         Ok(value) => value,
@@ -711,9 +743,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
     let stop = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Stats::new());
     let dns = Arc::new(Mutex::new(dns::DnsCache::new(
-        dns_cache_enabled != 0,
-        &read_string(&mut env, dns_resolvers).unwrap_or_default(),
-        &read_string(&mut env, dns_local).unwrap_or_default(),
+        dns_cache_enabled,
+        &read_string(env, dns_resolvers).unwrap_or_default(),
+        &read_string(env, dns_local).unwrap_or_default(),
     )));
 
     let alive = Arc::new(AtomicBool::new(true));
@@ -758,9 +790,48 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startWireGuard(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
-    mut env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    tun_fd: jint,
+    udp_fd: jint,
+    cert_path: JString<'local>,
+    key_path: JString<'local>,
+    peer_address: JString<'local>,
+    peer_port: jint,
+    local_address: JString<'local>,
+    local_port: jint,
+    sni: JString<'local>,
+    endpoint_pub_key_pem: JString<'local>,
+    dns_resolvers: JString<'local>,
+    dns_local: JString<'local>,
+    dns_cache_enabled: bool,
+) -> jlong {
+    unowned
+        .with_env(|env| -> Result<jlong, jni::errors::Error> {
+            Ok(start_masque(
+                env,
+                tun_fd,
+                udp_fd,
+                cert_path,
+                key_path,
+                peer_address,
+                peer_port,
+                local_address,
+                local_port,
+                sni,
+                endpoint_pub_key_pem,
+                dns_resolvers,
+                dns_local,
+                dns_cache_enabled,
+            ))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_masque(
+    env: &mut jni::Env,
     tun_fd: jint,
     udp_fd: jint,
     cert_path: JString,
@@ -773,29 +844,29 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
     endpoint_pub_key_pem: JString,
     dns_resolvers: JString,
     dns_local: JString,
-    dns_cache_enabled: jboolean,
+    dns_cache_enabled: bool,
 ) -> jlong {
     if tun_fd < 0 || udp_fd < 0 {
         return 0;
     }
 
-    let Some(cert_path) = read_string(&mut env, cert_path) else {
+    let Some(cert_path) = read_string(env, cert_path) else {
         return 0;
     };
-    let Some(key_path) = read_string(&mut env, key_path) else {
+    let Some(key_path) = read_string(env, key_path) else {
         return 0;
     };
-    let Some(peer_host) = read_string(&mut env, peer_address) else {
+    let Some(peer_host) = read_string(env, peer_address) else {
         return 0;
     };
-    let Some(local_host) = read_string(&mut env, local_address) else {
+    let Some(local_host) = read_string(env, local_address) else {
         return 0;
     };
-    let Some(sni) = read_string(&mut env, sni) else {
+    let Some(sni) = read_string(env, sni) else {
         return 0;
     };
     let endpoint_pub_key_pem =
-        read_string(&mut env, endpoint_pub_key_pem).filter(|value| !value.trim().is_empty());
+        read_string(env, endpoint_pub_key_pem).filter(|value| !value.trim().is_empty());
 
     let peer_ip: IpAddr = match peer_host.parse() {
         Ok(value) => value,
@@ -817,9 +888,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
         local,
         sni,
         endpoint_pub_key_pem,
-        dns_resolvers: read_string(&mut env, dns_resolvers).unwrap_or_default(),
-        dns_local: read_string(&mut env, dns_local).unwrap_or_default(),
-        dns_cache_enabled: dns_cache_enabled != 0,
+        dns_resolvers: read_string(env, dns_resolvers).unwrap_or_default(),
+        dns_local: read_string(env, dns_local).unwrap_or_default(),
+        dns_cache_enabled,
     };
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -857,9 +928,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_stop(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_stop<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
 ) {
     if handle == 0 {
@@ -876,26 +947,22 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stop(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_isRunning(
-    _env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_isRunning<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
 ) -> jboolean {
     if handle == 0 {
-        return 0;
+        return false;
     }
     let state = unsafe { &*(handle as *const Handle) };
-    if state.alive.load(Ordering::Relaxed) {
-        1
-    } else {
-        0
-    }
+    state.alive.load(Ordering::Relaxed)
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_lastError(
-    env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_lastError<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
 ) -> jstring {
     let message = if handle == 0 {
@@ -909,15 +976,17 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_lastError(
             .and_then(|error| error.clone())
             .unwrap_or_default()
     };
-    env.new_string(message)
-        .map(|value| value.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+    unowned
+        .with_env(|env| -> Result<jstring, jni::errors::Error> {
+            Ok(env.new_string(message)?.into_raw())
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
-    env: JNIEnv,
-    _class: JClass,
+pub extern "system" fn Java_app_lintas_core_NativeCore_stats<'local>(
+    mut unowned: EnvUnowned<'local>,
+    _class: JClass<'local>,
     handle: jlong,
 ) -> jlongArray {
     let (
@@ -961,8 +1030,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
         )
     };
 
-    match env.new_long_array(16) {
-        Ok(array) => {
+    unowned
+        .with_env(|env| -> Result<jlongArray, jni::errors::Error> {
+            let array = JLongArray::new(env, 16)?;
             let values = [
                 packets as jlong,
                 tx_bytes as jlong,
@@ -981,13 +1051,10 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats(
                 dns_entries as jlong,
                 dns_refreshes as jlong,
             ];
-            if env.set_long_array_region(&array, 0, &values).is_err() {
-                return std::ptr::null_mut();
-            }
-            array.into_raw() as jlongArray
-        }
-        Err(_) => std::ptr::null_mut(),
-    }
+            array.set_region(env, 0, &values)?;
+            Ok(array.into_raw() as jlongArray)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
 #[cfg(test)]

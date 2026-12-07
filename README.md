@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/hafizhlf/lintas-vpn/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/hafizhlf/lintas-vpn?style=flat-square&color=FF6A3D"></a>
   <img alt="Android 10+" src="https://img.shields.io/badge/Android-10%2B-3DDC84?style=flat-square&logo=android&logoColor=white">
-  <img alt="Kotlin 2.1" src="https://img.shields.io/badge/Kotlin-2.1-7F52FF?style=flat-square&logo=kotlin&logoColor=white">
+  <img alt="Kotlin 2.5" src="https://img.shields.io/badge/Kotlin-2.5-7F52FF?style=flat-square&logo=kotlin&logoColor=white">
   <img alt="Rust core" src="https://img.shields.io/badge/Rust-core-000000?style=flat-square&logo=rust&logoColor=white">
   <a href="LICENSE"><img alt="GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-3DA639?style=flat-square"></a>
 </p>
@@ -123,7 +123,7 @@ tunnel as limited data even when the underlying Wi-Fi is unmetered.
 ### Requirements
 
 - JDK 21
-- Android SDK 36 (build tools 36.0.0)
+- Android SDK 37.1 (build tools 37.0.0)
 - Android NDK 27.0.12077973
 - Rust stable with `cargo-ndk`
 - `ANDROID_NDK_HOME` pointing at the NDK
