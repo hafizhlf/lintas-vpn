@@ -69,6 +69,88 @@ LINTAS_STORE_PASS="$store_pass" LINTAS_KEY_PASS="$key_pass" \
 Build the Rust core before Gradle whenever `core/` changed; Gradle does not
 build it.
 
+## Release notes
+
+The GitHub release body is user-facing copy, so it is written in Indonesian,
+like the UI. `CHANGELOG.md` stays English and stays the engineering record: the
+two must agree on facts, but neither is a translation of the other. Do not
+rewrite the notes of a release that is already published.
+
+Every release body uses these four sections, in this order, with these
+headings, and nothing else. The bracketed parts below describe what goes
+there; everything outside brackets is the literal Indonesian copy.
+
+````markdown
+<1-3 sentences: what this version means for the user, not a list>
+
+## Yang berubah
+
+- **<Effect the user feels>.** <The mechanism, a sentence or two.>
+
+## Cara memasang
+
+- **Dari <previous version>:** <only what differs from the README, such as
+  identity or Play Protect>. Memasang update memutus VPN; sambungkan kembali
+  setelahnya.
+- Android 10 (API 29) atau lebih baru.
+
+## Verifikasi
+
+- <N> tes Rust, <N> tes Kotlin, `lintDebug` 0 error, `assembleRelease` sukses.
+- <Device>: <what was actually exercised, with numbers>.
+- **Belum diverifikasi:** <what was not tested, and why>.
+- Sertifikat penanda tangan: `<certificate SHA-256>`.
+
+## SHA-256
+
+```text
+<the line copied verbatim from SHA256SUMS>  lintas-<version>.apk
+```
+````
+
+Rules:
+
+- No `#` heading in the body. GitHub already prints the release name, so the
+  old `# Lintas v1.0.11` line rendered the title twice.
+- Keep the section order fixed. If a section has nothing to say, keep it and
+  say so; do not invent a section per release.
+- Lead each bullet with the effect, then the cause. A reader on a phone decides
+  from the first clause.
+- Put a CVE or a breaking change above the opening paragraph as a blockquote:
+  `> **Wajib baca sebelum memperbarui** — ...`.
+- `Cara memasang` does not repeat the README. It carries only what is specific
+  to this version. A WARP identity survives an install-over, so say it when
+  that is the point.
+- Every number comes from a measurement. If something was not measured, write
+  it under `Belum diverifikasi` rather than estimating; the section is required
+  even when its answer is "tidak ada".
+- `SHA256SUMS` lists every release, so a user who downloads one APK has no line
+  to match. Copy this version's line into the body. File names in that file are
+  bare, without the `dist/` prefix.
+
+Gather the two hashes the body needs:
+
+```bash
+sha256sum dist/lintas-<version>.apk
+/opt/android-sdk/build-tools/37.0.0/apksigner verify --print-certs \
+  dist/lintas-<version>.apk | grep "SHA-256 digest"
+```
+
+Publish the tag, the notes, the APK and `SHA256SUMS` together, then download the
+published assets back and check them, since a wrong hash in the body is a user
+following a command that fails. `gh` needs `-R` here because the check runs
+outside the repository:
+
+```bash
+gh release create v<version> --title "Lintas <version>" \
+  --notes-file /var/tmp/notes-<version>.md \
+  dist/lintas-<version>.apk dist/SHA256SUMS
+
+mkdir -p /var/tmp/verify-<version> && cd /var/tmp/verify-<version>
+gh release download v<version> -R hafizhlf/lintas-vpn
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
 ## Emulator
 
 - AVD: `lintas_test`, headless (`-no-window -no-audio -gpu swiftshader_indirect`).
