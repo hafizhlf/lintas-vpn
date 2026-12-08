@@ -1,8 +1,7 @@
 # Lintas — Toolchain dan dependensi 2026-12
 
 Tanggal: 2026-12-08
-Status: diimplementasikan; build, tes, lint, dan emulator lolos
-Belum dirilis: menunggu keputusan nomor versi
+Status: diimplementasikan dan dirilis sebagai 1.0.34 (versionCode 44)
 
 ## Latar belakang
 
@@ -95,6 +94,10 @@ kelalaian.
   fallback port, ping 0% loss (24 ms rata-rata). Keduanya membuktikan binding
   JNI 0.22 masih benar; `NativeCore.isRunning`, `lastError`, dan `stats` ikut
   terpanggil lewat layar.
+- APK 1.0.34 final (versionCode 44) diuji ulang di emulator: MASQUE handshake,
+  ping 5/5 0% loss (8 ms rata-rata), `dropped=0`, `deferred=0`, dan
+  `dumpsys package` membaca `versionName=1.0.34`. Sertifikat penanda tangan
+  tetap `0fa1eb30…c411d5`.
 
 ## Catatan
 
@@ -102,4 +105,12 @@ kelalaian.
   `Configuration.setVisible(boolean)`. Tumpukan panggilannya ada di
   `com.android.build.gradle.internal.plugins.BasePlugin`, yaitu kode AGP
   sendiri, bukan skrip build Lintas.
+- APK 1.0.34 berukuran 67,0 MB, naik 7 MB dari 59,9 MB di 1.0.33. Kenaikan itu
+  dari kode, bukan dari jar BouncyCastle (yang justru mengecil 8,3 → 7,1 MB):
+  Compose bertambah 19 605 → 22 845 kelas dan BouncyCastle 6 071 → 7 486
+  karena Compose BOM 2026.12 dan bcprov 1.87. Tidak ada kelas duplikat; 36 464
+  definisi kelas di 1.0.34 semuanya unik.
+- `SHA256SUMS` ikut dirapikan: nama berkasnya dulu campur antara polos dan
+  berprefiks `dist/`, dan baris `1.0.26` memuat hash yang salah. Keduanya
+  diperbaiki; sekarang seluruh 29 APK lokal lolos `sha256sum -c`.
 - Emulator dan APK uji sudah dimatikan/dihapus setelah verifikasi.

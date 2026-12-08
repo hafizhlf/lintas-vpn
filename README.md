@@ -99,10 +99,11 @@ interface. WARP registration and WARP+ activation go directly to Cloudflare.
 
 A WARP+ license key is optional.
 
-Verify the download with the `SHA256SUMS` asset from the same release:
+Verify the download with the `SHA256SUMS` asset from the same release. Download
+both files into the same folder first:
 
 ```bash
-sha256sum lintas-1.0.33.apk
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 ### Update checks

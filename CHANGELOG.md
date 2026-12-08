@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.0.34 - 2026-12-08
 
 - Compile with the Android 17 SDK: `compileSdk` 37.1, `targetSdk` 37, build
   tools 37.0.0. The Compose 1.13 libraries are built against 37.1, so
