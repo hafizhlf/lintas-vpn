@@ -60,7 +60,7 @@ JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64 ./gradlew \
 store_pass=$(sed -n 's/^storePassword=//p' "$HOME/.config/lintas/release.properties")
 key_pass=$(sed -n 's/^keyPassword=//p' "$HOME/.config/lintas/release.properties")
 LINTAS_STORE_PASS="$store_pass" LINTAS_KEY_PASS="$key_pass" \
-/opt/android-sdk/build-tools/36.0.0/apksigner sign \
+/opt/android-sdk/build-tools/37.0.0/apksigner sign \
   --ks "$HOME/.config/lintas/lintas-release.jks" \
   --ks-key-alias lintas --ks-pass env:LINTAS_STORE_PASS --key-pass env:LINTAS_KEY_PASS \
   --out dist/lintas-<version>.apk app/build/outputs/apk/release/app-release-unsigned.apk
