@@ -1,6 +1,5 @@
 package app.lintas.ui
 
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,8 +18,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import app.lintas.ui.theme.PaperInk
-import app.lintas.ui.theme.PaperLight
 import app.lintas.update.UpdateState
 import app.lintas.update.UpdateStatus
 
@@ -57,12 +54,8 @@ fun UpdateDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        modifier = Modifier.border(1.dp, PaperInk, RoundedCornerShape(2.dp)),
-        shape = RoundedCornerShape(2.dp),
-        containerColor = PaperLight,
-        titleContentColor = PaperInk,
-        textContentColor = PaperInk,
-        tonalElevation = 0.dp,
+        shape = RoundedCornerShape(28.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
         title = {
             Text(
                 "Pembaruan Lintas",

@@ -22,11 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -54,16 +56,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.lintas.ui.theme.PaperInk
-import app.lintas.ui.theme.PaperLight
-import app.lintas.ui.theme.PaperLine
-import app.lintas.ui.theme.PaperLineStrong
-import app.lintas.ui.theme.PaperMuted
 import androidx.core.graphics.drawable.toBitmap
 import app.lintas.vpn.SplitTunnelApp
 import app.lintas.vpn.SplitTunnelAppCatalog
 import app.lintas.vpn.SplitTunnelApps
 import app.lintas.vpn.pruneExcludedPackages
+import app.lintas.ui.expressive.ToggleRow
 import app.lintas.vpn.visibleSplitTunnelApps
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -106,8 +104,7 @@ fun SplitTunnelScreen(
         if (pruned != current) onExcludedChange(pruned)
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        PaperBackdrop(modifier = Modifier.fillMaxSize())
+    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -115,50 +112,62 @@ fun SplitTunnelScreen(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
         ) {
             Text(
-                "DOKUMEN · SPLIT TUNNEL",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontSize = 8.sp,
-                    letterSpacing = 1.2.sp,
-                ),
-                color = PaperMuted,
-                modifier = Modifier.padding(bottom = 4.dp),
+                "PENGATURAN · SPLIT TUNNEL",
+                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.3.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            ScreenHeader(
-                title = "Split tunnel",
-                subtitle = if (excluded.isEmpty()) {
-                    "Semua aplikasi melewati tunnel"
-                } else {
-                    "${excluded.size} aplikasi tidak melewati tunnel"
-                },
-                onBack = onBack,
-                action = {
-                    if (excluded.isNotEmpty()) {
-                        TextButton(onClick = { onExcludedChange(emptySet()) }) {
-                            Text("Bersihkan")
-                        }
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Kembali",
+                        tint = MaterialTheme.colorScheme.onSurface,
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Split tunnel",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                    )
+                    Text(
+                        if (excluded.isEmpty()) {
+                            "Semua aplikasi melewati tunnel"
+                        } else {
+                            "${excluded.size} aplikasi tidak melewati tunnel"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (excluded.isNotEmpty()) {
+                    TextButton(onClick = { onExcludedChange(emptySet()) }) {
+                        Text("Bersihkan")
                     }
-                },
-            )
+                }
+            }
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true,
-                shape = RoundedCornerShape(2.dp),
+                shape = RoundedCornerShape(16.dp),
                 placeholder = { Text("Cari aplikasi") },
                 leadingIcon = {
                     Icon(Icons.Outlined.Search, contentDescription = null)
                 },
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = PaperInk,
-                    unfocusedBorderColor = PaperLineStrong,
-                    focusedContainerColor = PaperLight.copy(alpha = 0.55f),
-                    unfocusedContainerColor = PaperLight.copy(alpha = 0.55f),
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = MaterialTheme.colorScheme.outline,
+                    focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
                     cursorColor = MaterialTheme.colorScheme.primary,
                 ),
             )
-            SwitchSettingRow(
+            ToggleRow(
                 title = "Tampilkan aplikasi sistem",
                 subtitle = if (includeSystem) {
                     "Aplikasi sistem ikut ditampilkan."
@@ -166,7 +175,7 @@ fun SplitTunnelScreen(
                     "Aplikasi yang sudah dikecualikan tetap terlihat."
                 },
                 checked = includeSystem,
-                onCheckedChange = { includeSystem = it },
+                onToggle = { includeSystem = it },
             )
             if (tunnelActive) {
                 Text(
@@ -274,7 +283,7 @@ private fun SplitTunnelAppRow(
         Spacer(Modifier.width(12.dp))
         Switch(checked = selected, onCheckedChange = null)
     }
-    HorizontalDivider(color = PaperLine.copy(alpha = 0.7f), thickness = 1.dp)
+    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 }
 
 @Composable
@@ -293,8 +302,8 @@ private fun AppIcon(packageName: String, icons: AppIconCache) {
     Box(
         modifier = Modifier
             .size(38.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(PaperLight),
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh),
         contentAlignment = Alignment.Center,
     ) {
         if (bitmap != null) {

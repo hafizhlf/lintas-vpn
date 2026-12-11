@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.0 - 2026-12-12
+
+- Replace the paper/passport interface with the Material 3 Expressive
+  direction chosen for Lintas. One shell now holds all four pages: tonal
+  surfaces, large type, a short navigation bar, pill actions, and the green
+  stamp colour as the primary. The passport metaphors and page numbering are
+  gone; UI copy stays Indonesian.
+- Beranda: one status block, live duration/upload/download tiles, a transport
+  control that distinguishes the preferred protocol from the active session,
+  the resolved route, and a pinned action. Disconnecting asks for confirmation
+  in a Material bottom sheet.
+- Rute: status chip, a three-stop path (device, Cloudflare, internet), the
+  endpoint and WARP address, resolver and Private DNS rows, and the DNS probe.
+- Sesi: live duration, download/upload/speed/packet tiles, and checks for the
+  TUN interface, the Rust core, and the active transport.
+- Pengaturan: WARP identity and registration, WARP+, transport, split tunnel,
+  DNS, cache, diagnostics, update, and version.
+- The DNS, update, WARP+, disconnect, and split-tunnel surfaces now use the
+  same theme. The old `Theme.kt`, `LintasApp.kt`, and the debug preview
+  activity are removed.
+- 80 Kotlin tests, `lintDebug`, and `assembleRelease` pass. Emulator: WARP
+  registration, WireGuard and MASQUE connect and disconnect, the disconnect sheet, DNS and
+  update dialogs, split tunnel, and dark mode.
+
 ## 1.0.35 - 2026-12-11
 
 - Stop parking the MASQUE transport thread in `recv` when the DATAGRAM send
