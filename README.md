@@ -19,16 +19,24 @@
 
 ## Screenshots
 
-| Beranda | Rute | Sesi | Dokumen |
+| Beranda | Rute | Sesi | Pengaturan |
 |:---:|:---:|:---:|:---:|
-| <img src="docs/images/home.png" width="200" alt="Beranda with an active WARP session"> | <img src="docs/images/routes.png" width="200" alt="Rute and transport details"> | <img src="docs/images/session.png" width="200" alt="Sesi with download speed and connection checks"> | <img src="docs/images/documents.png" width="200" alt="Dokumen with WARP identity, protocol, and update settings"> |
+| <img src="docs/images/home.png" width="200" alt="Beranda with an active WARP session"> | <img src="docs/images/routes.png" width="200" alt="Rute with the path, endpoint, and WARP address"> | <img src="docs/images/session.png" width="200" alt="Sesi with live counters and connection checks"> | <img src="docs/images/settings.png" width="200" alt="Pengaturan with WARP identity, transport, and preferences"> |
+
+<p align="center">
+  <img src="docs/images/dark.png" width="220" alt="Beranda in dark mode">
+  <br>
+  <sub>Dark mode follows the system.</sub>
+</p>
 
 ## Why Lintas
 
 Lintas is an open-source Android client for Cloudflare WARP. It pairs a Rust
 data plane with a Jetpack Compose interface: WireGuard and MASQUE
 (HTTP/3 / CONNECT-IP) share one WARP identity, and the app talks directly to
-Cloudflare without a relay or account server.
+Cloudflare without a relay or account server. The 1.1 interface follows
+Material 3 Expressive: one shell for Beranda, Rute, Sesi, and Pengaturan, with
+light and dark schemes drawn from the same tonal palette.
 
 > Lintas is an independent project and is not affiliated with Cloudflare.
 
@@ -43,7 +51,7 @@ Cloudflare without a relay or account server.
 - Network handover recovery with bounded endpoint DNS, a visible
   **Menyambung ulang** state, and MASQUE handshake retries.
 - One WARP consumer identity is shared by both transports. Choose the transport
-  in Dokumen; the next connection uses it.
+  on Beranda or in Pengaturan; the next connection uses it.
 
 ### Built to stay connected
 
@@ -95,7 +103,8 @@ interface. WARP registration and WARP+ activation go directly to Cloudflare.
    [Releases](https://github.com/hafizhlf/lintas-vpn/releases/latest).
 2. Android 10 (API 29) or newer is required.
 3. Allow your browser to install unknown apps the first time.
-4. Open Lintas, register a free WARP identity in **Dokumen**, then connect.
+4. Open Lintas and connect from **Beranda**. If there is no WARP identity yet,
+   the app offers to register one first.
 
 A WARP+ license key is optional.
 
@@ -109,8 +118,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 ### Update checks
 
 Lintas checks GitHub Releases at most once every 24 hours and on demand from
-**Dokumen → Pembaruan**. When a newer release is available, the dialog shows the
-version and a button to open the release page in your browser. Download the APK
+**Pengaturan → Pembaruan**. When a newer release is available, the dialog shows
+the version and a button to open the release page in your browser. Download the APK
 from there and install it manually; Lintas no longer downloads or installs APKs
 on its own.
 
@@ -164,16 +173,18 @@ APK; sign it with your own release keystore before distributing it.
 app/        Kotlin, Jetpack Compose, VpnService, WARP control plane
 core/       Rust data plane, JNI, WireGuard and MASQUE transports
 docs/       System design, release plans, and README screenshots
-mockups/    UI design reference
+mockups/    Early UI design reference
 ```
 
 ## Status
 
 Tested on a Poco X8 Pro Max (Android 16) with both WireGuard and MASQUE. The
 transport reconnects after active-path changes without tearing down the VPN
-interface. Split tunneling is available in Dokumen; update checks open the
-GitHub release page. Kill switch is not part of this release yet. The app UI is
-in Indonesian.
+interface. The 1.1.0 interface was exercised on an x86_64 emulator in light and
+dark mode; real-device layout and large font scales are still to be checked.
+Split tunneling is available in Pengaturan; update checks open the GitHub
+release page. Kill switch is not part of this release yet. The app UI is in
+Indonesian.
 
 Releases are published on GitHub. Download and install updates from the release
 page with your browser. Installing an update disconnects the VPN; it does not
