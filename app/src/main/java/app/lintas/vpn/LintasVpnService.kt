@@ -895,7 +895,9 @@ class LintasVpnService : VpnService() {
             .setMtu(1280)
             .addAddress(ipv4, 32)
             .addRoute("0.0.0.0", 0)
-            .setBlocking(true)
+            // Non-blocking is what lets the native loop stop a batch on EAGAIN
+            // instead of parking the thread that reads ACKs and runs timers.
+            .setBlocking(false)
             // Android marks VPNs from Q+ targets as metered by default, which
             // makes apps defer large transfers even on unmetered Wi-Fi. Match
             // WireGuard Android and report the tunnel as unmetered.
@@ -1117,7 +1119,10 @@ class LintasVpnService : VpnService() {
                                     "retrans=${stats.getOrElse(12) { 0L }} " +
                                     "dnsHits=${stats.getOrElse(13) { 0L }} " +
                                     "dnsEntries=${stats.getOrElse(14) { 0L }} " +
-                                    "dnsRefresh=${stats.getOrElse(15) { 0L }}",
+                                    "dnsRefresh=${stats.getOrElse(15) { 0L }} " +
+                                    "udpErr=${stats.getOrElse(16) { 0L }} " +
+                                    "txInvalid=${stats.getOrElse(17) { 0L }} " +
+                                    "rxInvalid=${stats.getOrElse(18) { 0L }}",
                             )
                             lastTxBytes = txNow
                             lastRxBytes = rxNow

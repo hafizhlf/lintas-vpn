@@ -21,8 +21,6 @@ public final class NativeCore {
         return LOADED;
     }
 
-    public static native long start(int tunFd);
-
     public static native long startWireGuard(
             int tunFd,
             int udpFd,

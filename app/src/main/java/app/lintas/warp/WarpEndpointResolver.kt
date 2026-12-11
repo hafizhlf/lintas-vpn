@@ -17,6 +17,7 @@ import java.util.concurrent.TimeoutException
 class WarpEndpointResolver(
     private val timeoutMs: Long = 2_000L,
     private val failureTtlMs: Long = 60_000L,
+    private val successTtlMs: Long = 10 * 60_000L,
     lookup: (String) -> InetAddress? = { host ->
         runCatching { InetAddress.getAllByName(host) }
             .getOrNull()
@@ -32,13 +33,22 @@ class WarpEndpointResolver(
     private val executor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "lintas-endpoint-resolver").apply { isDaemon = true }
     }
-    private val resolved = ConcurrentHashMap<String, InetAddress>()
+    private data class Resolved(val address: InetAddress, val at: Long)
+
+    private val resolved = ConcurrentHashMap<String, Resolved>()
     private val failedAt = ConcurrentHashMap<String, Long>()
 
     fun resolve(host: String): InetAddress? {
         val key = host.trim()
         if (key.isEmpty()) return null
-        resolved[key]?.let { return it }
+        val now = System.currentTimeMillis()
+        resolved[key]?.let { cached ->
+            if (now - cached.at < successTtlMs) return cached.address
+            // A long-lived service can outlive a DNS change or an anycast
+            // rotation. Expiring the success entry is what makes the next
+            // reconnect resolve again instead of dialing a stale address.
+            resolved.remove(key, cached)
+        }
 
         val failed = failedAt[key]
         if (failed != null && System.currentTimeMillis() - failed < failureTtlMs) {
@@ -47,7 +57,7 @@ class WarpEndpointResolver(
 
         if (isIpLiteral(key)) {
             return runCatching { InetAddress.getByName(key) }
-                .onSuccess { resolved[key] = it }
+                .onSuccess { resolved[key] = Resolved(it, System.currentTimeMillis()) }
                 .getOrNull()
         }
 
@@ -61,7 +71,7 @@ class WarpEndpointResolver(
             if (address == null) {
                 failedAt[key] = System.currentTimeMillis()
             } else {
-                resolved[key] = address
+                resolved[key] = Resolved(address, System.currentTimeMillis())
                 failedAt.remove(key)
             }
             address

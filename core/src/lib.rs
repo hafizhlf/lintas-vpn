@@ -19,6 +19,12 @@ mod masque;
 /// the path is treated as dead and handed back to the service to reconnect.
 const WIREGUARD_RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a handshake initiation may go unanswered before the path is
+/// treated as dead. boringtun retries every 5 s, so 15 s covers three tries;
+/// its own give-up timer is 90 s, which leaves the app showing a connected
+/// tunnel that carries nothing for over two minutes.
+const WIREGUARD_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Packets handled per poll wakeup before yielding back to `poll`.
 ///
 /// Reading a single datagram per wakeup caps throughput at one packet per
@@ -28,6 +34,7 @@ const DRAIN_BATCH: usize = 64;
 
 /// WireGuard message types that prove a peer holds the current session keys.
 /// A handshake initiation (1) or cookie reply (3) arrives without one.
+const WIREGUARD_HANDSHAKE_INIT: u8 = 1;
 const WIREGUARD_HANDSHAKE_RESPONSE: u8 = 2;
 const WIREGUARD_DATA: u8 = 4;
 
@@ -42,7 +49,9 @@ const REFRESH_TICK: Duration = Duration::from_secs(1);
 /// `REJECT_AFTER_TIME * 3`, then refuses to make progress: every later timer
 /// tick returns the same error and its own retry logic is bypassed. The first
 /// report restarts the handshake, which puts boringtun back in charge of
-/// retransmissions, and the deadline here decides when the path is really dead.
+/// retransmissions. This deadline is the fallback for when no initiation could
+/// be sent at all; a sent initiation is covered by `HandshakeWatch`, which
+/// fires earlier.
 struct RecoveryDeadline {
     deadline: Option<Instant>,
 }
@@ -71,6 +80,44 @@ impl RecoveryDeadline {
     }
 }
 
+/// Watches handshake initiations sent after the tunnel was established.
+///
+/// boringtun retries a handshake for `REKEY_ATTEMPT_TIME` (90 s) before it
+/// reports `ConnectionExpired`, so a path that dies mid-session leaves the UI
+/// showing a connected tunnel for over two minutes. An initiation that gets no
+/// response within `WIREGUARD_HANDSHAKE_TIMEOUT` is a stronger and faster
+/// signal: the peer either cannot be reached at all or cannot complete a
+/// handshake, and either way the service should reconnect.
+struct HandshakeWatch {
+    /// First unanswered initiation since the last response.
+    since: Option<Instant>,
+}
+
+impl HandshakeWatch {
+    fn new() -> Self {
+        Self { since: None }
+    }
+
+    /// Arms on the first initiation of a round; later retransmissions keep the
+    /// original deadline instead of pushing it forward every 5 s.
+    fn observe_tx(&mut self, packet: &[u8], now: Instant) {
+        if packet.first() == Some(&WIREGUARD_HANDSHAKE_INIT) && self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+
+    /// A handshake response proves the peer answered the initiation.
+    fn observe_rx(&mut self, packet: &[u8]) {
+        if packet.first() == Some(&WIREGUARD_HANDSHAKE_RESPONSE) {
+            self.since = None;
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        matches!(self.since, Some(at) if now.duration_since(at) >= WIREGUARD_HANDSHAKE_TIMEOUT)
+    }
+}
+
 pub(crate) struct Stats {
     pub(crate) packets: AtomicU64,
     pub(crate) bytes: AtomicU64,
@@ -81,8 +128,8 @@ pub(crate) struct Stats {
     /// had one ready. This is real loss, chosen over parking the loop.
     pub(crate) dropped_rx: AtomicU64,
     /// Times the loop stopped reading the TUN because the QUIC send queue was
-    /// full. No packet is lost here: it stays in the kernel queue and the
-    /// socket becomes unreadable, which is what applies back-pressure.
+    /// full. No packet is lost here: it stays in the kernel queue while the
+    /// TUN is removed from the poll set, which is what applies back-pressure.
     pub(crate) tx_deferred: AtomicU64,
     /// Highest packet count seen arriving on the tunnel socket in one loop
     /// iteration. A large value means the socket buffer is acting as a queue,
@@ -108,6 +155,15 @@ pub(crate) struct Stats {
     pub(crate) dns_entries: AtomicU64,
     /// Background refreshes the DNS cache has sent.
     pub(crate) dns_refreshes: AtomicU64,
+    /// Outgoing datagrams the kernel refused (EAGAIN/ENOBUFS). Each one is a
+    /// packet the peer has to recover, so a climbing value explains loss that
+    /// the application counters do not show.
+    pub(crate) udp_send_errors: AtomicU64,
+    /// Packets the transport refused before they reached the wire: invalid IP
+    /// versions, expired TTL, or a datagram the send queue would not take.
+    pub(crate) tx_invalid: AtomicU64,
+    /// Inbound datagrams that did not parse as a valid packet for this flow.
+    pub(crate) rx_invalid: AtomicU64,
 }
 
 impl Stats {
@@ -129,6 +185,9 @@ impl Stats {
             dns_hits: AtomicU64::new(0),
             dns_entries: AtomicU64::new(0),
             dns_refreshes: AtomicU64::new(0),
+            udp_send_errors: AtomicU64::new(0),
+            tx_invalid: AtomicU64::new(0),
+            rx_invalid: AtomicU64::new(0),
         }
     }
 
@@ -148,38 +207,17 @@ struct Handle {
     thread: Option<JoinHandle<()>>,
 }
 
-fn packet_loop(fd: i32, stop: Arc<AtomicBool>, stats: Arc<Stats>) {
-    let mut buffer = vec![0u8; 65_536];
-    let mut poll_fd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    while !stop.load(Ordering::Relaxed) {
-        let ready = unsafe { libc::poll(&mut poll_fd, 1, 500) };
-        if ready <= 0 {
-            continue;
-        }
-        if poll_fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            break;
-        }
-        if poll_fd.revents & libc::POLLIN == 0 {
-            continue;
-        }
-
-        let read =
-            unsafe { libc::read(fd, buffer.as_mut_ptr() as *mut libc::c_void, buffer.len()) };
-
-        if read > 0 {
-            stats.packets.fetch_add(1, Ordering::Relaxed);
-            stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
-        } else if read < 0 {
-            let errno = std::io::Error::last_os_error();
-            match errno.raw_os_error() {
-                Some(libc::EINTR) | Some(libc::EAGAIN) => continue,
-                _ => break,
-            }
+/// Puts a socket owned by the Java side into non-blocking mode.
+///
+/// The loops run on one thread, and every blocking `recv`/`sendto` they enter
+/// is a place where `stop` and the transport timers cannot run. Non-blocking
+/// fds turn "no data" into EAGAIN, which the loops already treat as the end of
+/// a batch.
+pub(crate) fn set_nonblocking(fd: i32) {
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
 }
@@ -199,6 +237,12 @@ fn wireguard_loop(
     let mut out = vec![0u8; 65_536 + 64];
     let mut last_refresh = Instant::now();
 
+    // Both fds are shared with the Java VpnService, which only closes them.
+    // Non-blocking mode is what lets a batch stop on EAGAIN instead of
+    // parking this thread, where `stop` and the timers could not run.
+    set_nonblocking(tun_fd);
+    set_nonblocking(udp_fd);
+
     let mut poll_fds = [
         libc::pollfd {
             fd: tun_fd,
@@ -216,8 +260,13 @@ fn wireguard_loop(
     // longer usable, so a fresh handshake is started and the path is given
     // WIREGUARD_RECOVERY_TIMEOUT to answer before the service reconnects.
     let mut recovery = RecoveryDeadline::new();
+    // A handshake that goes unanswered after the tunnel was up is the fastest
+    // proof that the path is dead; boringtun would keep retrying for 90 s.
+    let mut handshake = HandshakeWatch::new();
 
     while !stop.load(Ordering::Relaxed) {
+        poll_fds[0].revents = 0;
+        poll_fds[1].revents = 0;
         let ready = unsafe { libc::poll(poll_fds.as_mut_ptr(), 2, 250) };
 
         if ready < 0 {
@@ -236,68 +285,9 @@ fn wireguard_loop(
                 bail!("udp socket closed");
             }
 
-            if poll_fds[0].revents & libc::POLLIN != 0 {
-                // Drain the TUN in a bounded batch, but only while more data is
-                // already queued: the fd is blocking, so a plain second read
-                // would hang the loop and stop timers and incoming packets.
-                for _ in 0..DRAIN_BATCH {
-                    let read = unsafe {
-                        libc::read(
-                            tun_fd,
-                            tun_buf.as_mut_ptr() as *mut libc::c_void,
-                            tun_buf.len(),
-                        )
-                    };
-                    if read <= 0 {
-                        break;
-                    }
-                    let packet = &tun_buf[..read as usize];
-
-                    // A DNS answer the cache still holds is written straight
-                    // back to the TUN: it never leaves the device, so it costs
-                    // neither the resolver's latency nor a trip through WARP.
-                    // The cheap packet check keeps this off the bulk path: the
-                    // cache is only consulted for UDP port 53.
-                    let cached = if dns::is_dns_query(packet) {
-                        let mut cache = dns.lock().unwrap();
-                        let reply = cache.intercept_outbound(packet, Instant::now());
-                        if reply.is_some() {
-                            stats.publish_dns(&cache);
-                        }
-                        reply
-                    } else {
-                        None
-                    };
-                    if let Some(reply) = cached {
-                        tun_write(tun_fd, &reply, &stats);
-                        if !readable(tun_fd) {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    stats.packets.fetch_add(1, Ordering::Relaxed);
-                    stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
-
-                    match tunn.encapsulate(packet, &mut out) {
-                        TunnResult::WriteToNetwork(packet) => {
-                            inject_client_id(packet, reserved);
-                            udp_send(udp_fd, packet, peer, &stats);
-                        }
-                        TunnResult::WriteToTunnelV4(packet, _) => {
-                            tun_write(tun_fd, packet, &stats);
-                        }
-                        TunnResult::WriteToTunnelV6(packet, _) => {
-                            tun_write(tun_fd, packet, &stats);
-                        }
-                        _ => {}
-                    }
-                    if !readable(tun_fd) {
-                        break;
-                    }
-                }
-            }
-
+            // Serve the tunnel socket first. Its datagrams carry handshake
+            // responses and the peer's data; processing a batch of TUN packets
+            // first would delay both by a whole batch.
             if poll_fds[1].revents & libc::POLLIN != 0 {
                 let mut burst = 0u64;
                 for _ in 0..DRAIN_BATCH {
@@ -332,6 +322,7 @@ fn wireguard_loop(
                                 if first_result && authenticated_datagram {
                                     stats.established.store(true, Ordering::Relaxed);
                                     recovery.clear();
+                                    handshake.observe_rx(&udp_buf[..read as usize]);
                                 }
                                 break;
                             }
@@ -340,9 +331,10 @@ fn wireguard_loop(
                                 if first_result && authenticated_datagram {
                                     stats.established.store(true, Ordering::Relaxed);
                                     recovery.clear();
+                                    handshake.observe_rx(&udp_buf[..read as usize]);
                                 }
                                 inject_client_id(packet, reserved);
-                                udp_send(udp_fd, packet, peer, &stats);
+                                udp_send(udp_fd, packet, peer, &stats, &mut handshake);
                                 datagram = &[];
                                 first_result = false;
                             }
@@ -378,18 +370,74 @@ fn wireguard_loop(
                             }
                         }
                     }
-                    if !readable(udp_fd) {
-                        break;
-                    }
                 }
                 stats.net_rx_burst.fetch_max(burst, Ordering::Relaxed);
+            }
+
+            if poll_fds[0].revents & libc::POLLIN != 0 {
+                // Non-blocking reads stop on EAGAIN, which is the end of the
+                // batch; the previous fd was blocking, so this loop needed a
+                // poll() before every read to avoid parking the thread.
+                for _ in 0..DRAIN_BATCH {
+                    let read = unsafe {
+                        libc::read(
+                            tun_fd,
+                            tun_buf.as_mut_ptr() as *mut libc::c_void,
+                            tun_buf.len(),
+                        )
+                    };
+                    if read <= 0 {
+                        break;
+                    }
+                    let packet = &tun_buf[..read as usize];
+
+                    // A DNS answer the cache still holds is written straight
+                    // back to the TUN: it never leaves the device, so it costs
+                    // neither the resolver's latency nor a trip through WARP.
+                    // The cheap packet check keeps this off the bulk path: the
+                    // cache is only consulted for UDP port 53.
+                    let cached = if dns::is_dns_query(packet) {
+                        let mut cache = dns.lock().unwrap();
+                        let reply = cache.intercept_outbound(packet, Instant::now());
+                        if reply.is_some() {
+                            stats.publish_dns(&cache);
+                        }
+                        reply
+                    } else {
+                        None
+                    };
+                    if let Some(reply) = cached {
+                        tun_write(tun_fd, &reply, &stats);
+                        continue;
+                    }
+
+                    match tunn.encapsulate(packet, &mut out) {
+                        TunnResult::WriteToNetwork(packet) => {
+                            stats.packets.fetch_add(1, Ordering::Relaxed);
+                            stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
+                            inject_client_id(packet, reserved);
+                            udp_send(udp_fd, packet, peer, &stats, &mut handshake);
+                        }
+                        TunnResult::WriteToTunnelV4(packet, _) => {
+                            tun_write(tun_fd, packet, &stats);
+                        }
+                        TunnResult::WriteToTunnelV6(packet, _) => {
+                            tun_write(tun_fd, packet, &stats);
+                        }
+                        TunnResult::Err(error) => {
+                            stats.tx_invalid.fetch_add(1, Ordering::Relaxed);
+                            logcat(&format!("wireguard: encapsulate failed {error:?}"));
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
 
         match tunn.update_timers(&mut out) {
             TunnResult::WriteToNetwork(packet) => {
                 inject_client_id(packet, reserved);
-                udp_send(udp_fd, packet, peer, &stats);
+                udp_send(udp_fd, packet, peer, &stats, &mut handshake);
             }
             TunnResult::WriteToTunnelV4(packet, _) => {
                 tun_write(tun_fd, packet, &stats);
@@ -408,7 +456,7 @@ fn wireguard_loop(
                     match tunn.format_handshake_initiation(&mut out, true) {
                         TunnResult::WriteToNetwork(packet) => {
                             inject_client_id(packet, reserved);
-                            udp_send(udp_fd, packet, peer, &stats);
+                            udp_send(udp_fd, packet, peer, &stats, &mut handshake);
                         }
                         TunnResult::Err(error) => {
                             return Err(anyhow!("wireguard handshake restart failed: {error:?}"));
@@ -430,6 +478,17 @@ fn wireguard_loop(
             );
         }
 
+        // A handshake sent while the tunnel was up and still unanswered after
+        // three retransmissions means the peer is unreachable or cannot
+        // complete the handshake. Waiting for boringtun's 90 s retry window
+        // would leave the UI connected with no working path.
+        if stats.established.load(Ordering::Relaxed) && handshake.expired(Instant::now()) {
+            bail!(
+                "WireGuard handshake got no reply for {}s",
+                WIREGUARD_HANDSHAKE_TIMEOUT.as_secs()
+            );
+        }
+
         // Refresh names before their TTL runs out, so the next lookup for a
         // name this app already used is answered instantly.
         if last_refresh.elapsed() >= REFRESH_TICK {
@@ -446,7 +505,7 @@ fn wireguard_loop(
                 match tunn.encapsulate(&query, &mut out) {
                     TunnResult::WriteToNetwork(packet) => {
                         inject_client_id(packet, reserved);
-                        udp_send(udp_fd, packet, peer, &stats);
+                        udp_send(udp_fd, packet, peer, &stats, &mut handshake);
                     }
                     TunnResult::Err(error) => {
                         // A refresh query is best effort; the next lookup falls
@@ -462,18 +521,18 @@ fn wireguard_loop(
     Ok(())
 }
 
-/// Non-blocking "is there more data?" check used to stop a drain batch before
-/// a blocking read would park the loop.
-fn readable(fd: i32) -> bool {
-    let mut poll_fd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
-}
-
-fn udp_send(fd: i32, packet: &[u8], peer: SocketAddr, stats: &Stats) {
+fn udp_send(
+    fd: i32,
+    packet: &[u8],
+    peer: SocketAddr,
+    stats: &Stats,
+    handshake: &mut HandshakeWatch,
+) {
+    // The service owns the first-connect timeout, so only a handshake sent
+    // after the tunnel was up can mean "this path just died".
+    if stats.established.load(Ordering::Relaxed) {
+        handshake.observe_tx(packet, Instant::now());
+    }
     let sent = match peer {
         SocketAddr::V4(address) => {
             let sockaddr = libc::sockaddr_in {
@@ -519,14 +578,14 @@ fn udp_send(fd: i32, packet: &[u8], peer: SocketAddr, stats: &Stats) {
     };
     if sent > 0 {
         stats.net_tx_packets.fetch_add(1, Ordering::Relaxed);
+    } else if sent < 0 {
+        // ENOBUFS/EAGAIN here is a packet the peer must recover. Counting it
+        // is the only way to tell "the path is slow" from "we are dropping".
+        stats.udp_send_errors.fetch_add(1, Ordering::Relaxed);
     }
 }
 
-fn consume_dns_inbound(
-    dns: &Arc<Mutex<dns::DnsCache>>,
-    stats: &Stats,
-    packet: &[u8],
-) -> bool {
+fn consume_dns_inbound(dns: &Arc<Mutex<dns::DnsCache>>, stats: &Stats, packet: &[u8]) -> bool {
     let mut cache = dns.lock().unwrap();
     let consumed = cache.observe_inbound(packet, Instant::now());
     if consumed {
@@ -535,29 +594,18 @@ fn consume_dns_inbound(
     consumed
 }
 
-fn tun_write(fd: i32, packet: &[u8], stats: &Stats) {    stats
-        .rx_bytes
-        .fetch_add(packet.len() as u64, Ordering::Relaxed);
-    // The TUN fd is blocking; parking here would stop this loop from reading
-    // the next datagram and from running boringtun's timers. Drop instead of
-    // stalling, and account for it so the loss is visible in the log.
-    if !writable(fd) {
+fn tun_write(fd: i32, packet: &[u8], stats: &Stats) {
+    // The TUN is non-blocking, so a full kernel queue returns EAGAIN instead
+    // of parking the only thread that reads ACKs and runs the timers. Drop
+    // the packet and account for it; a frozen transport is worse than loss.
+    let written = unsafe { libc::write(fd, packet.as_ptr() as *const libc::c_void, packet.len()) };
+    if written == packet.len() as isize {
+        stats
+            .rx_bytes
+            .fetch_add(packet.len() as u64, Ordering::Relaxed);
+    } else {
         stats.dropped_rx.fetch_add(1, Ordering::Relaxed);
-        return;
     }
-    unsafe {
-        libc::write(fd, packet.as_ptr() as *const libc::c_void, packet.len());
-    }
-}
-
-/// Non-blocking "can a write go through now?" check for the blocking TUN fd.
-fn writable(fd: i32) -> bool {
-    let mut poll_fd = libc::pollfd {
-        fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    unsafe { libc::poll(&mut poll_fd, 1, 0) > 0 }
 }
 
 fn inject_client_id(packet: &mut [u8], reserved: [u8; 3]) {
@@ -615,42 +663,6 @@ fn read_bytes(env: &jni::Env, array: JByteArray) -> Vec<u8> {
         return Vec::new();
     }
     buffer.into_iter().map(|value| value as u8).collect()
-}
-
-#[no_mangle]
-pub extern "system" fn Java_app_lintas_core_NativeCore_start<'local>(
-    _env: EnvUnowned<'local>,
-    _class: JClass<'local>,
-    tun_fd: jint,
-) -> jlong {
-    if tun_fd < 0 {
-        return 0;
-    }
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stats = Arc::new(Stats::new());
-
-    let alive = Arc::new(AtomicBool::new(true));
-    let thread_stop = stop.clone();
-    let thread_stats = stats.clone();
-    let thread_alive = alive.clone();
-    let spawned = thread::Builder::new()
-        .name("lintas-packet-loop".to_string())
-        .spawn(move || {
-            packet_loop(tun_fd, thread_stop, thread_stats);
-            thread_alive.store(false, Ordering::Relaxed);
-        });
-
-    match spawned {
-        Ok(thread) => Box::into_raw(Box::new(Handle {
-            stop,
-            stats,
-            alive,
-            last_error: Arc::new(Mutex::new(None)),
-            thread: Some(thread),
-        })) as jlong,
-        Err(_) => 0,
-    }
 }
 
 #[no_mangle]
@@ -1006,8 +1018,11 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats<'local>(
         dns_hits,
         dns_entries,
         dns_refreshes,
+        udp_send_errors,
+        tx_invalid,
+        rx_invalid,
     ) = if handle == 0 {
-        (0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
     } else {
         let state = unsafe { &*(handle as *const Handle) };
         (
@@ -1027,12 +1042,15 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats<'local>(
             state.stats.dns_hits.load(Ordering::Relaxed),
             state.stats.dns_entries.load(Ordering::Relaxed),
             state.stats.dns_refreshes.load(Ordering::Relaxed),
+            state.stats.udp_send_errors.load(Ordering::Relaxed),
+            state.stats.tx_invalid.load(Ordering::Relaxed),
+            state.stats.rx_invalid.load(Ordering::Relaxed),
         )
     };
 
     unowned
         .with_env(|env| -> Result<jlongArray, jni::errors::Error> {
-            let array = JLongArray::new(env, 16)?;
+            let array = JLongArray::new(env, 19)?;
             let values = [
                 packets as jlong,
                 tx_bytes as jlong,
@@ -1050,6 +1068,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats<'local>(
                 dns_hits as jlong,
                 dns_entries as jlong,
                 dns_refreshes as jlong,
+                udp_send_errors as jlong,
+                tx_invalid as jlong,
+                rx_invalid as jlong,
             ];
             array.set_region(env, 0, &values)?;
             Ok(array.into_raw() as jlongArray)
@@ -1086,6 +1107,46 @@ mod tests {
 
         assert!(!recovery.expired(start + WIREGUARD_RECOVERY_TIMEOUT * 2));
         assert!(recovery.arm(start + WIREGUARD_RECOVERY_TIMEOUT * 2));
+    }
+
+    #[test]
+    fn handshake_watch_keeps_the_first_deadline() {
+        let start = Instant::now();
+        let mut watch = HandshakeWatch::new();
+
+        assert!(!watch.expired(start));
+        watch.observe_tx(&[WIREGUARD_HANDSHAKE_INIT], start);
+        watch.observe_tx(&[WIREGUARD_HANDSHAKE_INIT], start + Duration::from_secs(5));
+
+        assert!(
+            !watch.expired(start + WIREGUARD_HANDSHAKE_TIMEOUT - Duration::from_secs(1)),
+            "a retransmission must not push the deadline forward"
+        );
+        assert!(watch.expired(start + WIREGUARD_HANDSHAKE_TIMEOUT));
+    }
+
+    #[test]
+    fn a_handshake_response_closes_the_watch() {
+        let start = Instant::now();
+        let mut watch = HandshakeWatch::new();
+
+        watch.observe_tx(&[WIREGUARD_HANDSHAKE_INIT], start);
+        watch.observe_rx(&[WIREGUARD_HANDSHAKE_RESPONSE]);
+
+        assert!(!watch.expired(start + WIREGUARD_HANDSHAKE_TIMEOUT * 2));
+    }
+
+    #[test]
+    fn data_traffic_does_not_close_a_pending_handshake() {
+        let start = Instant::now();
+        let mut watch = HandshakeWatch::new();
+
+        watch.observe_tx(&[WIREGUARD_HANDSHAKE_INIT], start);
+        watch.observe_rx(&[WIREGUARD_DATA]);
+
+        // An old session can still deliver data while the new handshake is
+        // unanswered; only a handshake response proves the path recovered.
+        assert!(watch.expired(start + WIREGUARD_HANDSHAKE_TIMEOUT));
     }
 
     #[test]

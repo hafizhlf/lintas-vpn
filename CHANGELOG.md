@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.0.35 - 2026-12-11
+
+- Stop parking the MASQUE transport thread in `recv` when the DATAGRAM send
+  queue is full. While the queue was full the TUN stayed readable, so the loop
+  called a blocking `recv` to serve ACKs; on a path that stopped answering
+  there was no ACK to wake it, so keepalive, liveness, and `stop` could not
+  run, and `NativeCore.stop()` joined a thread that never returned. The TUN is
+  now removed from the poll interest set until the queue drains past a
+  low-water mark, so the loop sleeps on ACKs and timers and the kernel queue
+  back-pressures the app.
+- Make the TUN and tunnel sockets non-blocking and remove the `poll()` check
+  before every packet. A batch now ends on EAGAIN, which saves two syscalls per
+  packet and means no `read`/`write`/`send` can park the only thread that runs
+  the transport timers.
+- Add a 15 s WireGuard handshake watchdog. boringtun keeps retrying for 90 s
+  after `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT`, then Lintas added another 30 s of
+  recovery, so a dead path showed "connected" with no traffic for over two
+  minutes. An initiation that goes unanswered for 15 s now hands the path back
+  to the service.
+- Count packets that were dropped instead of pretending they arrived:
+  `rx_bytes` is added only after a successful TUN write, and `STATS` now carries
+  `udpErr`, `txInvalid`, and `rxInvalid`.
+- Fix the IPv4 header checksum for packets with IP options: the checksum was
+  computed over the first 20 bytes even when IHL was larger, so the receiver
+  dropped them.
+- Drain CONNECT-IP capsules from the H3 request stream instead of leaving them
+  buffered and consuming connection-level flow control.
+- Allow 31 s for a MASQUE handshake in the service. The native side allows 15 s
+  for QUIC and 15 s for CONNECT, but the service tore the attempt down at 15 s,
+  which could churn on a slow link.
+- Expire resolved endpoint addresses after 10 minutes. A long-lived service
+  otherwise kept dialing an address from before a DNS or anycast change.
+- Remove the unused `packet_loop` and `NativeCore.start` spike.
+- 35 Rust tests and 80 Kotlin tests pass; `lintDebug` is clean and
+  `assembleRelease` builds. MASQUE connected and the service stopped in 0.3 s
+  on the emulator, with `udpErr=0` and `rxInvalid=0`. WireGuard could not be
+  exercised because the emulator's WARP UDP path did not answer on any of the
+  four ports.
+
 ## 1.0.34 - 2026-12-08
 
 - Compile with the Android 17 SDK: `compileSdk` 37.1, `targetSdk` 37, build

@@ -50,4 +50,22 @@ class WarpEndpointResolverTest {
             resolver.shutdown()
         }
     }
+
+    @Test fun successfulLookupExpires() {
+        var calls = 0
+        val resolver = WarpEndpointResolver(timeoutMs = 100L, successTtlMs = 40L) {
+            calls += 1
+            InetAddress.getByName("127.0.0.2")
+        }
+        try {
+            assertEquals("127.0.0.2", resolver.resolve("fallback.invalid")?.hostAddress)
+            assertEquals("127.0.0.2", resolver.resolve("fallback.invalid")?.hostAddress)
+            assertEquals(1, calls)
+            Thread.sleep(70L)
+            assertEquals("127.0.0.2", resolver.resolve("fallback.invalid")?.hostAddress)
+            assertEquals(2, calls)
+        } finally {
+            resolver.shutdown()
+        }
+    }
 }

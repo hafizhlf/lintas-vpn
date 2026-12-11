@@ -11,12 +11,12 @@ internal object TransportHandshake {
      *
      * WireGuard proves itself with a single handshake round trip, so a short
      * window fails fast on a blocked UDP port. MASQUE completes QUIC/TLS first
-     * and only then sends the CONNECT-IP request, which on a slow link needs
-     * more than one round trip; failing at five ticks tears down handshakes
-     * that are still in progress.
+     * and only then sends the CONNECT-IP request; the native side allows 15 s
+     * for each phase, so this must outlast 30 s or the service tears down a
+     * handshake that is still in progress on a slow link.
      */
     fun timeoutTicks(transport: TunnelTransport): Int = when (transport) {
-        TunnelTransport.MASQUE -> 15
+        TunnelTransport.MASQUE -> 31
         else -> 5
     }
 
