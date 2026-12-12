@@ -180,7 +180,7 @@ mockups/    Early UI design reference
 
 Tested on a Poco X8 Pro Max (Android 16) with both WireGuard and MASQUE. The
 transport reconnects after active-path changes without tearing down the VPN
-interface. The 1.1.0 interface was exercised on an x86_64 emulator in light and
+interface. The 1.1 interface was exercised on an x86_64 emulator in light and
 dark mode; real-device layout and large font scales are still to be checked.
 Split tunneling is available in Pengaturan; update checks open the GitHub
 release page. Kill switch is not part of this release yet. The app UI is in

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.1 - 2026-12-12
 
 - Animate the status wave on Beranda: a slow drift while connected and a faster
   one while connecting. It stays static when the system reports animations
