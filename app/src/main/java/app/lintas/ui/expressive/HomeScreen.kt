@@ -54,6 +54,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -70,6 +71,8 @@ import app.lintas.vpn.VpnProtocol
 import app.lintas.warp.WarpIdentity
 import app.lintas.warp.WarpState
 import app.lintas.warp.WarpStatus
+import kotlin.math.PI
+import kotlin.math.sin
 import java.util.Locale
 
 @Composable
@@ -505,17 +508,28 @@ private fun StatusWave(
     Canvas(modifier = modifier) {
         val amplitude = 2.4.dp.toPx()
         val period = 26.dp.toPx()
+        val edgeFade = 26.dp.toPx()
         val centerY = size.height / 2f
         val shift = phase * period
+        val step = 1.dp.toPx().coerceAtLeast(1f)
         val path = Path()
-        var x = -period + shift
-        path.moveTo(x, centerY)
-        while (x < size.width + period) {
-            path.quadraticTo(x + period / 4f, centerY - amplitude, x + period / 2f, centerY)
-            path.quadraticTo(x + period * 3f / 4f, centerY + amplitude, x + period, centerY)
-            x += period
+        var x = 0f
+        while (x < size.width) {
+            // Pin both ends: the travelling wave fades out before the edge, so
+            // the line cannot look like it is sliding off the screen.
+            val edge = minOf(x, size.width - x) / edgeFade
+            val envelope = edge.coerceIn(0f, 1f).let { it * it * (3f - 2f * it) }
+            val y = centerY + amplitude * envelope *
+                sin((x - shift) * 2f * PI.toFloat() / period)
+            if (x == 0f) path.moveTo(x, y) else path.lineTo(x, y)
+            x += step
         }
-        drawPath(path, color, style = Stroke(width = strokeWidth, cap = StrokeCap.Round))
+        path.lineTo(size.width, centerY)
+        drawPath(
+            path,
+            color,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
     }
 }
 

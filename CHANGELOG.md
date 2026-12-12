@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Pin both ends of the Beranda status wave while its middle travels. Moving
+  the whole path made the left edge bob and read as the line sliding sideways.
+
 ## 1.1.1 - 2026-12-12
 
 - Animate the status wave on Beranda: a slow drift while connected and a faster
