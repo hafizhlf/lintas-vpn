@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Animate the status wave on Beranda: a slow drift while connected and a faster
+  one while connecting. It stays static when the system reports animations
+  off.
+- Combine the download and upload counters into one Data tile on Beranda. Long
+  values such as `1.1 GB` were truncated in the three-column layout; Sesi
+  still shows both directions.
+
 ## 1.1.0 - 2026-12-12
 
 - Replace the paper/passport interface with the Material 3 Expressive

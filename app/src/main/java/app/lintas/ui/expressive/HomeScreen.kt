@@ -190,14 +190,11 @@ fun HomeScreen(
             )
 
             Spacer(Modifier.height(10.dp))
-            if (connecting) {
-                ConnectingWave(modifier = Modifier.fillMaxWidth().height(16.dp))
-            } else {
-                StaticWave(
-                    active = protected,
-                    modifier = Modifier.fillMaxWidth().height(16.dp),
-                )
-            }
+            StatusWave(
+                active = protected,
+                running = connecting || registering,
+                modifier = Modifier.fillMaxWidth().height(16.dp),
+            )
 
             AnimatedVisibility(
                 visible = error && tunnel.error != null,
@@ -224,13 +221,8 @@ fun HomeScreen(
                             modifier = Modifier.weight(1f),
                         )
                         StatTile(
-                            label = "Unduh",
-                            value = formatBytes(tunnel.rxBytes),
-                            modifier = Modifier.weight(1f),
-                        )
-                        StatTile(
-                            label = "Unggah",
-                            value = formatBytes(tunnel.bytes),
+                            label = "Data",
+                            value = formatBytes(tunnel.rxBytes + tunnel.bytes),
                             modifier = Modifier.weight(1f),
                         )
                     }
@@ -478,18 +470,37 @@ private fun TransportChip(protocol: VpnProtocol) {
 }
 
 @Composable
-private fun ConnectingWave(modifier: Modifier = Modifier) {
-    val transition = rememberInfiniteTransition(label = "connectingWave")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1_800, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "phase",
-    )
-    val color = MaterialTheme.colorScheme.primary
+private fun StatusWave(
+    active: Boolean,
+    running: Boolean,
+    modifier: Modifier = Modifier,
+) {
+    val animate = running || active
+    val periodMillis = when {
+        running -> 1_800
+        active -> 7_000
+        else -> 0
+    }
+    val phase = if (animate) {
+        val transition = rememberInfiniteTransition(label = "statusWave")
+        val value by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = periodMillis, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart,
+            ),
+            label = "phase",
+        )
+        value
+    } else {
+        0f
+    }
+    val color = if (running || active) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.outlineVariant
+    }
     val strokeWidth = with(LocalDensity.current) { 2.5.dp.toPx() }
     Canvas(modifier = modifier) {
         val amplitude = 2.4.dp.toPx()
@@ -503,31 +514,6 @@ private fun ConnectingWave(modifier: Modifier = Modifier) {
             path.quadraticTo(x + period / 4f, centerY - amplitude, x + period / 2f, centerY)
             path.quadraticTo(x + period * 3f / 4f, centerY + amplitude, x + period, centerY)
             x += period
-        }
-        drawPath(path, color, style = Stroke(width = strokeWidth, cap = StrokeCap.Round))
-    }
-}
-
-@Composable
-private fun StaticWave(active: Boolean, modifier: Modifier = Modifier) {
-    val color = if (active) {
-        MaterialTheme.colorScheme.primary
-    } else {
-        MaterialTheme.colorScheme.outlineVariant
-    }
-    val strokeWidth = with(LocalDensity.current) { 2.5.dp.toPx() }
-    Canvas(modifier = modifier) {
-        val amplitude = 2.4.dp.toPx()
-        val period = 26.dp.toPx()
-        val centerY = size.height / 2f
-        val path = Path().apply {
-            var x = -period
-            moveTo(x, centerY)
-            while (x < size.width + period) {
-                quadraticTo(x + period / 4f, centerY - amplitude, x + period / 2f, centerY)
-                quadraticTo(x + period * 3f / 4f, centerY + amplitude, x + period, centerY)
-                x += period
-            }
         }
         drawPath(path, color, style = Stroke(width = strokeWidth, cap = StrokeCap.Round))
     }
