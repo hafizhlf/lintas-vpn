@@ -14,8 +14,8 @@ android {
         applicationId = "app.lintas"
         minSdk = 29
         targetSdk = 37
-        versionCode = (project.findProperty("lintasVersionCode") as String?)?.toInt() ?: 48
-        versionName = (project.findProperty("lintasVersionName") as String?) ?: "1.1.2"
+        versionCode = (project.findProperty("lintasVersionCode") as String?)?.toInt() ?: 49
+        versionName = (project.findProperty("lintasVersionName") as String?) ?: "1.1.3"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

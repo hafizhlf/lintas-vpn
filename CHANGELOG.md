@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.3 - 2026-12-13
 
 - Pad WireGuard transport packets to a 16-byte multiple, capped at the 1280
   byte tunnel MTU. The spec requires it, the official Rust implementation does
