@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -36,7 +36,67 @@ const DRAIN_BATCH: usize = 64;
 /// A handshake initiation (1) or cookie reply (3) arrives without one.
 const WIREGUARD_HANDSHAKE_INIT: u8 = 1;
 const WIREGUARD_HANDSHAKE_RESPONSE: u8 = 2;
+const WIREGUARD_COOKIE_REPLY: u8 = 3;
 const WIREGUARD_DATA: u8 = 4;
+
+/// Must match `VpnService.Builder.setMtu` in `LintasVpnService`.
+const TUN_MTU: usize = 1280;
+
+/// WireGuard pads transport messages to a multiple of 16 bytes, up to the
+/// interface MTU. boringtun leaves this to the caller; the official Rust
+/// implementation does the same padding in its TUN worker. The receiver trims
+/// the padding using the inner IP length, so this only hides size classes and
+/// does not change what reaches the peer.
+fn padded_transport_len(len: usize, mtu: usize) -> usize {
+    if len >= mtu {
+        return len;
+    }
+    ((len + 15) & !15).min(mtu)
+}
+
+/// Reads the peer address out of a `recvfrom` result.
+fn socket_endpoint(storage: &libc::sockaddr_storage) -> Option<SocketAddr> {
+    match storage.ss_family as libc::c_int {
+        libc::AF_INET => {
+            // `s_addr` is network byte order; reading its bytes directly keeps
+            // this independent of the host byte order.
+            let address = unsafe { &*(storage as *const _ as *const libc::sockaddr_in) };
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
+                u16::from_be(address.sin_port),
+            )))
+        }
+        libc::AF_INET6 => {
+            let address = unsafe { &*(storage as *const _ as *const libc::sockaddr_in6) };
+            let ip = Ipv6Addr::from(address.sin6_addr.s6_addr);
+            let port = u16::from_be(address.sin6_port);
+            // A dual-stack Android socket reports IPv4 peers as v4-mapped
+            // IPv6. Treat them as IPv4 so endpoint roaming and cookie keys
+            // match the address this client sends to.
+            Some(match ip.to_ipv4_mapped() {
+                Some(ipv4) => SocketAddr::V4(SocketAddrV4::new(ipv4, port)),
+                None => SocketAddr::V6(SocketAddrV6::new(
+                    ip,
+                    port,
+                    address.sin6_flowinfo,
+                    address.sin6_scope_id,
+                )),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Adopts a peer's new source address after an authenticated packet, as
+/// WireGuard peers may roam between addresses. Keep the socket family; sending
+/// an IPv6 destination through an IPv4 socket would only fail later.
+fn adopt_endpoint(peer: &mut SocketAddr, source: Option<SocketAddr>) {
+    if let Some(source) = source {
+        if source.is_ipv4() == peer.is_ipv4() {
+            *peer = source;
+        }
+    }
+}
 
 /// How often the DNS cache is swept and asked for refresh queries. One second
 /// is far below the shortest refresh window, so a name is never refreshed late
@@ -227,7 +287,7 @@ fn wireguard_loop(
     udp_fd: i32,
     mut tunn: Tunn,
     reserved: [u8; 3],
-    peer: SocketAddr,
+    mut peer: SocketAddr,
     stop: Arc<AtomicBool>,
     stats: Arc<Stats>,
     dns: Arc<Mutex<dns::DnsCache>>,
@@ -291,17 +351,29 @@ fn wireguard_loop(
             if poll_fds[1].revents & libc::POLLIN != 0 {
                 let mut burst = 0u64;
                 for _ in 0..DRAIN_BATCH {
+                    let mut source_storage: libc::sockaddr_storage =
+                        unsafe { std::mem::zeroed() };
+                    let mut source_len =
+                        std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
                     let read = unsafe {
-                        libc::recv(
+                        libc::recvfrom(
                             udp_fd,
                             udp_buf.as_mut_ptr() as *mut libc::c_void,
                             udp_buf.len(),
                             0,
+                            &mut source_storage as *mut _ as *mut libc::sockaddr,
+                            &mut source_len,
                         )
                     };
                     if read <= 0 {
                         break;
                     }
+                    // The source matters twice: boringtun needs it to answer a
+                    // handshake flood with a cookie instead of dropping the
+                    // handshake, and an authenticated packet may reveal that
+                    // the peer has roamed to a new address.
+                    let source = socket_endpoint(&source_storage);
+                    let source_ip = source.map(|address| address.ip());
                     burst += 1;
                     stats.net_rx_packets.fetch_add(1, Ordering::Relaxed);
                     strip_client_id(&mut udp_buf[..read as usize]);
@@ -314,7 +386,7 @@ fn wireguard_loop(
                     let mut first_result = true;
                     let mut datagram: &[u8] = &udp_buf[..read as usize];
                     loop {
-                        match tunn.decapsulate(None, datagram, &mut out) {
+                        match tunn.decapsulate(source_ip, datagram, &mut out) {
                             TunnResult::Done => {
                                 // A data-typed datagram with an empty payload is
                                 // an authenticated keepalive. A Done after a
@@ -323,6 +395,7 @@ fn wireguard_loop(
                                     stats.established.store(true, Ordering::Relaxed);
                                     recovery.clear();
                                     handshake.observe_rx(&udp_buf[..read as usize]);
+                                    adopt_endpoint(&mut peer, source);
                                 }
                                 break;
                             }
@@ -332,9 +405,26 @@ fn wireguard_loop(
                                     stats.established.store(true, Ordering::Relaxed);
                                     recovery.clear();
                                     handshake.observe_rx(&udp_buf[..read as usize]);
+                                    adopt_endpoint(&mut peer, source);
                                 }
+                                // A handshake response or cookie is an answer
+                                // to the datagram just received, so it must go
+                                // back to that source even before the endpoint
+                                // is trusted. Keepalives and queued packets go
+                                // to the current peer.
+                                let reply_to_source = first_result
+                                    && matches!(
+                                        packet.first(),
+                                        Some(&WIREGUARD_HANDSHAKE_RESPONSE)
+                                            | Some(&WIREGUARD_COOKIE_REPLY)
+                                    );
+                                let destination = if reply_to_source {
+                                    source.unwrap_or(peer)
+                                } else {
+                                    peer
+                                };
                                 inject_client_id(packet, reserved);
-                                udp_send(udp_fd, packet, peer, &stats, &mut handshake);
+                                udp_send(udp_fd, packet, destination, &stats, &mut handshake);
                                 datagram = &[];
                                 first_result = false;
                             }
@@ -343,6 +433,7 @@ fn wireguard_loop(
                                 // live no matter what type carried it.
                                 stats.established.store(true, Ordering::Relaxed);
                                 recovery.clear();
+                                adopt_endpoint(&mut peer, source);
                                 if dns::is_dns_response(packet)
                                     && consume_dns_inbound(&dns, &stats, packet)
                                 {
@@ -357,6 +448,7 @@ fn wireguard_loop(
                             TunnResult::WriteToTunnelV6(packet, _) => {
                                 stats.established.store(true, Ordering::Relaxed);
                                 recovery.clear();
+                                adopt_endpoint(&mut peer, source);
                                 if dns::is_dns_response(packet)
                                     && consume_dns_inbound(&dns, &stats, packet)
                                 {
@@ -389,7 +481,8 @@ fn wireguard_loop(
                     if read <= 0 {
                         break;
                     }
-                    let packet = &tun_buf[..read as usize];
+                    let packet_len = read as usize;
+                    let packet = &tun_buf[..packet_len];
 
                     // A DNS answer the cache still holds is written straight
                     // back to the TUN: it never leaves the device, so it costs
@@ -411,10 +504,14 @@ fn wireguard_loop(
                         continue;
                     }
 
-                    match tunn.encapsulate(packet, &mut out) {
+                    let send_len = padded_transport_len(packet_len, TUN_MTU);
+                    if send_len > packet_len {
+                        tun_buf[packet_len..send_len].fill(0);
+                    }
+                    match tunn.encapsulate(&tun_buf[..send_len], &mut out) {
                         TunnResult::WriteToNetwork(packet) => {
                             stats.packets.fetch_add(1, Ordering::Relaxed);
-                            stats.bytes.fetch_add(read as u64, Ordering::Relaxed);
+                            stats.bytes.fetch_add(packet_len as u64, Ordering::Relaxed);
                             inject_client_id(packet, reserved);
                             udp_send(udp_fd, packet, peer, &stats, &mut handshake);
                         }
@@ -501,7 +598,9 @@ fn wireguard_loop(
                 stats.publish_dns(&cache);
                 queries
             };
-            for query in queries {
+            for mut query in queries {
+                let padded = padded_transport_len(query.len(), TUN_MTU);
+                query.resize(padded, 0);
                 match tunn.encapsulate(&query, &mut out) {
                     TunnResult::WriteToNetwork(packet) => {
                         inject_client_id(packet, reserved);
@@ -1150,6 +1249,34 @@ mod tests {
     }
 
     #[test]
+    fn padding_rounds_up_to_sixteen_and_stops_at_mtu() {
+        assert_eq!(padded_transport_len(20, TUN_MTU), 32);
+        assert_eq!(padded_transport_len(32, TUN_MTU), 32);
+        assert_eq!(padded_transport_len(1270, TUN_MTU), 1280);
+        assert_eq!(padded_transport_len(1279, TUN_MTU), 1280);
+        assert_eq!(padded_transport_len(1280, TUN_MTU), 1280);
+        assert_eq!(
+            padded_transport_len(1281, TUN_MTU),
+            1281,
+            "a packet already past the MTU is not made larger"
+        );
+    }
+
+    #[test]
+    fn an_authenticated_packet_can_move_the_endpoint() {
+        let mut peer: SocketAddr = "162.159.192.1:2408".parse().unwrap();
+        adopt_endpoint(&mut peer, Some("162.159.193.7:2408".parse().unwrap()));
+        assert_eq!(peer, "162.159.193.7:2408".parse().unwrap());
+
+        adopt_endpoint(&mut peer, Some("[2606:4700::1]:2408".parse().unwrap()));
+        assert_eq!(
+            peer.to_string(),
+            "162.159.193.7:2408",
+            "a different socket family is ignored"
+        );
+    }
+
+    #[test]
     fn wireguard_handshake_and_packet_roundtrip() {
         let a_secret = StaticSecret::from([1u8; 32]);
         let b_secret = StaticSecret::from([2u8; 32]);
@@ -1178,13 +1305,11 @@ mod tests {
         assert_eq!(response[0], 2);
 
         let _ = a.decapsulate(None, &response, &mut a_out);
-        let data = loop {
-            match a.decapsulate(None, &[], &mut a_out) {
-                TunnResult::WriteToNetwork(p) => break p.to_vec(),
-                TunnResult::Done => panic!("queued packet was not flushed"),
-                TunnResult::Err(e) => panic!("unexpected error: {e:?}"),
-                _ => panic!("unexpected result while flushing"),
-            }
+        let data = match a.decapsulate(None, &[], &mut a_out) {
+            TunnResult::WriteToNetwork(p) => p.to_vec(),
+            TunnResult::Done => panic!("queued packet was not flushed"),
+            TunnResult::Err(e) => panic!("unexpected error: {e:?}"),
+            _ => panic!("unexpected result while flushing"),
         };
         assert_eq!(data[0], 4);
 

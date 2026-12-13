@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Pad WireGuard transport packets to a 16-byte multiple, capped at the 1280
+  byte tunnel MTU. The spec requires it, the official Rust implementation does
+  it, and full-size packets are unchanged because 1280 is already a multiple.
+- Give boringtun the source address of each datagram. Under a handshake flood
+  it can now answer with a cookie instead of dropping the handshake, and an
+  authenticated packet from a new address can move the peer endpoint as
+  WireGuard's roaming rules allow. Handshake replies and cookies go back to the
+  datagram's source; keepalives and data go to the current endpoint.
+
 ## 1.1.2 - 2026-12-12
 
 - Pin both ends of the Beranda status wave while its middle travels. Moving
