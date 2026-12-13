@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.4 - 2026-12-13
+
+- Move DNS settings from a dialog to a full page. A summary card follows the
+  edited selection, the four presets became described cards, and the address
+  list is monospaced with inline validation. The dialog had to scroll, shrank
+  under the keyboard, and left no room for the Private DNS warning.
+- Move update checking into a bottom sheet shaped like the WARP+ license sheet.
+  Release notes are rendered as headings, bullets, bold spans, and code blocks
+  instead of eight lines of raw Markdown.
+- Share one settings-page header between split tunnel, DNS, and the update
+  surface, so every sub-page has the same back arrow, title, and text action.
+- 86 Kotlin tests, `lintDebug`, and `assembleRelease` pass. Emulator: the new
+  DNS page renders, preset selection updates the summary, saving persists
+  AdGuard, back discards changes, and the update sheet opens over settings.
+
 ## 1.1.3 - 2026-12-13
 
 - Pad WireGuard transport packets to a 16-byte multiple, capped at the 1280
