@@ -22,13 +22,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -61,6 +59,7 @@ import app.lintas.vpn.SplitTunnelApp
 import app.lintas.vpn.SplitTunnelAppCatalog
 import app.lintas.vpn.SplitTunnelApps
 import app.lintas.vpn.pruneExcludedPackages
+import app.lintas.ui.expressive.SettingsPageHead
 import app.lintas.ui.expressive.ToggleRow
 import app.lintas.vpn.visibleSplitTunnelApps
 import kotlinx.coroutines.Dispatchers
@@ -111,43 +110,25 @@ fun SplitTunnelScreen(
                 .safeDrawingPadding()
                 .padding(horizontal = 20.dp, vertical = 8.dp),
         ) {
-            Text(
-                "PENGATURAN · SPLIT TUNNEL",
-                style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 1.3.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Kembali",
-                        tint = MaterialTheme.colorScheme.onSurface,
-                    )
-                }
-                Spacer(Modifier.width(4.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Split tunnel",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        if (excluded.isEmpty()) {
-                            "Semua aplikasi melewati tunnel"
-                        } else {
-                            "${excluded.size} aplikasi tidak melewati tunnel"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                if (excluded.isNotEmpty()) {
-                    TextButton(onClick = { onExcludedChange(emptySet()) }) {
-                        Text("Bersihkan")
+            SettingsPageHead(
+                section = "Split tunnel",
+                title = "Split tunnel",
+                subtitle = if (excluded.isEmpty()) {
+                    "Semua aplikasi melewati tunnel"
+                } else {
+                    "${excluded.size} aplikasi tidak melewati tunnel"
+                },
+                onBack = onBack,
+                action = if (excluded.isNotEmpty()) {
+                    {
+                        TextButton(onClick = { onExcludedChange(emptySet()) }) {
+                            Text("Bersihkan")
+                        }
                     }
-                }
-            }
+                } else {
+                    null
+                },
+            )
             Spacer(Modifier.height(12.dp))
             OutlinedTextField(
                 value = query,

@@ -13,7 +13,7 @@ class UpdateUiTest {
         pageUrl = "https://github.com/hafizhlf/lintas-vpn/releases/tag/v1.0.8",
     )
 
-    @Test fun errorActionMatchesDialogRetry() {
+    @Test fun errorActionRetries() {
         val state = UpdateState(
             status = UpdateStatus.ERROR,
             currentVersion = "1.0.7",
@@ -29,6 +29,14 @@ class UpdateUiTest {
             release = release,
         )
         assertEquals("Buka halaman rilis", updateAction(state))
+    }
+
+    @Test fun upToDateActionChecksAgain() {
+        val state = UpdateState(
+            status = UpdateStatus.UP_TO_DATE,
+            currentVersion = "1.0.8",
+        )
+        assertEquals("Cek lagi", updateAction(state))
     }
 
     @Test fun availableSubtitleWinsOverJustUpdatedNotice() {

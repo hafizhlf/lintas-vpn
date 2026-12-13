@@ -26,13 +26,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import app.lintas.ui.DnsResolverDialog
+import app.lintas.ui.DnsResolverScreen
 import app.lintas.ui.SplitTunnelScreen
-import app.lintas.ui.UpdateDialog
+import app.lintas.ui.UpdateSheet
 import app.lintas.update.UpdateController
 import app.lintas.update.UpdateStatus
 import app.lintas.vpn.DiagnosticLog
-import app.lintas.vpn.DnsResolver
 import app.lintas.vpn.TunnelStatus
 import app.lintas.vpn.VpnController
 import app.lintas.vpn.VpnPreferences
@@ -66,7 +65,7 @@ fun LintasApp(
 
     var showSplitTunnel by rememberSaveable { mutableStateOf(false) }
     var showDnsResolver by rememberSaveable { mutableStateOf(false) }
-    var showUpdateDialog by rememberSaveable { mutableStateOf(false) }
+    var showUpdate by rememberSaveable { mutableStateOf(false) }
     var showDisconnect by rememberSaveable { mutableStateOf(false) }
     var showWarpPlus by rememberSaveable { mutableStateOf(false) }
     var showResetWarp by rememberSaveable { mutableStateOf(false) }
@@ -112,6 +111,19 @@ fun LintasApp(
                 VpnPreferences.saveExcludedApps(context, next)
             },
             onBack = { showSplitTunnel = false },
+        )
+        return
+    }
+
+    if (showDnsResolver) {
+        DnsResolverScreen(
+            current = dnsResolver,
+            privateDnsStrict = privateDnsStrictHost(),
+            onSave = { settings ->
+                VpnPreferences.saveDnsResolver(context, settings)
+                dnsResolver = settings
+            },
+            onBack = { showDnsResolver = false },
         )
         return
     }
@@ -198,7 +210,7 @@ fun LintasApp(
                     },
                     onShowResetWarp = { showResetWarp = true },
                     onOpenUpdate = {
-                        showUpdateDialog = true
+                        showUpdate = true
                         UpdateController.clearJustUpdated()
                         if (
                             update.status == UpdateStatus.IDLE ||
@@ -252,6 +264,31 @@ fun LintasApp(
         )
     }
 
+    if (showUpdate) {
+        UpdateSheet(
+            state = update,
+            onCheck = { UpdateController.check(context, manual = true) },
+            onOpenRelease = { url ->
+                if (url.startsWith("https://github.com/hafizhlf/lintas-vpn/releases/")) {
+                    runCatching {
+                        context.startActivity(
+                            Intent(Intent.ACTION_VIEW, url.toUri())
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                        )
+                    }.onFailure { error ->
+                        DiagnosticLog.log("UPDATE", "release link failed: ${error.message}")
+                        Toast.makeText(
+                            context,
+                            "Tidak bisa membuka tautan rilis.",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
+            onDismiss = { showUpdate = false },
+        )
+    }
+
     if (showWarpPlus) {
         WarpPlusSheet(
             identity = warp.identity,
@@ -272,49 +309,6 @@ fun LintasApp(
                     WarpController.clearWarpPlusFeedback()
                 }
             },
-        )
-    }
-
-    if (showDnsResolver) {
-        DnsResolverDialog(
-            current = dnsResolver,
-            privateDnsStrict = privateDnsStrictHost(),
-            onSave = { settings ->
-                if (settings == null) {
-                    VpnPreferences.resetDnsResolver(context)
-                    dnsResolver = DnsResolver.defaultSettings
-                } else {
-                    VpnPreferences.saveDnsResolver(context, settings)
-                    dnsResolver = settings
-                }
-                showDnsResolver = false
-            },
-            onDismiss = { showDnsResolver = false },
-        )
-    }
-
-    if (showUpdateDialog) {
-        UpdateDialog(
-            state = update,
-            onCheck = { UpdateController.check(context, manual = true) },
-            onOpenRelease = { url ->
-                if (url.startsWith("https://github.com/hafizhlf/lintas-vpn/releases/")) {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Intent.ACTION_VIEW, url.toUri())
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }.onFailure { error ->
-                        DiagnosticLog.log("UPDATE", "release link failed: ${error.message}")
-                        Toast.makeText(
-                            context,
-                            "Tidak bisa membuka tautan rilis.",
-                            Toast.LENGTH_SHORT,
-                        ).show()
-                    }
-                }
-            },
-            onDismiss = { showUpdateDialog = false },
         )
     }
 

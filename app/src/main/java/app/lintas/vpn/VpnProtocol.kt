@@ -39,10 +39,6 @@ object VpnPreferences {
             .apply()
     }
 
-    fun resetDnsResolver(context: Context) {
-        prefs(context).edit().remove(KEY_DNS_RESOLVER).apply()
-    }
-
     /**
      * Whether the tunnel keeps recently used names warm ahead of their TTL.
      * Off by default: Android's own resolver already caches answers, and this
