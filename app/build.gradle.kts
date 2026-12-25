@@ -14,8 +14,8 @@ android {
         applicationId = "app.lintas"
         minSdk = 29
         targetSdk = 37
-        versionCode = (project.findProperty("lintasVersionCode") as String?)?.toInt() ?: 50
-        versionName = (project.findProperty("lintasVersionName") as String?) ?: "1.1.4"
+        versionCode = providers.gradleProperty("lintasVersionCode").get().toInt()
+        versionName = providers.gradleProperty("lintasVersionName").get()
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -24,7 +24,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -74,9 +75,9 @@ dependencies {
 
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
-    implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
 
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

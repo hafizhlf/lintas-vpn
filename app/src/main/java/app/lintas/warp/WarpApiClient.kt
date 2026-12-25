@@ -2,6 +2,8 @@ package app.lintas.warp
 
 import android.net.Network
 import android.os.Build
+import app.lintas.net.createBoundSocket
+import app.lintas.net.resolveOnUnderlying
 import app.lintas.vpn.VpnProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -37,11 +39,8 @@ object WarpApiClient {
     @Volatile var network: Network? = null
 
     private val socketFactory = object : SocketFactory() {
-        override fun createSocket(): Socket {
-            val socket = Socket()
-            network?.let { active -> runCatching { active.bindSocket(socket) } }
-            return socket
-        }
+        override fun createSocket(): Socket =
+            createBoundSocket(network) { active, socket -> active.bindSocket(socket) }
 
         override fun createSocket(host: String?, port: Int): Socket =
             createSocket().apply { connect(java.net.InetSocketAddress(host, port)) }
@@ -66,11 +65,8 @@ object WarpApiClient {
         .readTimeout(30, TimeUnit.SECONDS)
         .socketFactory(socketFactory)
         .dns(object : Dns {
-            override fun lookup(hostname: String): List<InetAddress> {
-                val active = network ?: return Dns.SYSTEM.lookup(hostname)
-                return runCatching { active.getAllByName(hostname).toList() }
-                    .getOrElse { Dns.SYSTEM.lookup(hostname) }
-            }
+            override fun lookup(hostname: String): List<InetAddress> =
+                resolveOnUnderlying(network) { active -> active.getAllByName(hostname).toList() }
         })
         .build()
 

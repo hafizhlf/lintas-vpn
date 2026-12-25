@@ -1,8 +1,10 @@
 # Lintas — MASQUE: BBR2 dan pacing
 
 Tanggal: 2026-12-06, diperbarui 2026-12-07 (deteksi loss dengan jitter)
-Status: diimplementasikan; diverifikasi di emulator
-Target rilis: 1.0.27 (versionCode 37), 1.0.28 (38), 1.0.29 (39)
+Status: **dibatalkan untuk BBR2.** MASQUE sekarang memakai CUBIC
+(`CONGESTION_CONTROL` di `core/src/masque.rs`); perbaikan loss threshold tetap
+dipertahankan.
+Target rilis asli: 1.0.27 (versionCode 37), 1.0.28 (38), 1.0.29 (39)
 
 ## Masalah ketiga: "1.0.25 terasa paling lancar" (1.0.30)
 

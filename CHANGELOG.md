@@ -1,5 +1,11 @@
 # Changelog
 
+<!-- generated-changelog:start -->
+## Unreleased
+
+_No unreleased changes._
+<!-- generated-changelog:end -->
+
 ## 1.1.4 - 2026-12-13
 
 - Move DNS settings from a dialog to a full page. A summary card follows the

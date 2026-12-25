@@ -267,6 +267,19 @@ struct Handle {
     thread: Option<JoinHandle<()>>,
 }
 
+impl Handle {
+    /// Signals the transport thread to stop, waits for it to exit, and then
+    /// releases the handle. The Java side must treat the handle as invalid
+    /// after `stop` returns.
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.alive.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Puts a socket owned by the Java side into non-blocking mode.
 ///
 /// The loops run on one thread, and every blocking `recv`/`sendto` they enter
@@ -906,14 +919,13 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque<'local>(
     _class: JClass<'local>,
     tun_fd: jint,
     udp_fd: jint,
-    cert_path: JString<'local>,
-    key_path: JString<'local>,
+    cert_pem: JString<'local>,
+    key_pem: JString<'local>,
     peer_address: JString<'local>,
     peer_port: jint,
     local_address: JString<'local>,
     local_port: jint,
     sni: JString<'local>,
-    endpoint_pub_key_pem: JString<'local>,
     dns_resolvers: JString<'local>,
     dns_local: JString<'local>,
     dns_cache_enabled: bool,
@@ -924,14 +936,13 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_startMasque<'local>(
                 env,
                 tun_fd,
                 udp_fd,
-                cert_path,
-                key_path,
+                cert_pem,
+                key_pem,
                 peer_address,
                 peer_port,
                 local_address,
                 local_port,
                 sni,
-                endpoint_pub_key_pem,
                 dns_resolvers,
                 dns_local,
                 dns_cache_enabled,
@@ -945,14 +956,13 @@ fn start_masque(
     env: &mut jni::Env,
     tun_fd: jint,
     udp_fd: jint,
-    cert_path: JString,
-    key_path: JString,
+    cert_pem: JString,
+    key_pem: JString,
     peer_address: JString,
     peer_port: jint,
     local_address: JString,
     local_port: jint,
     sni: JString,
-    endpoint_pub_key_pem: JString,
     dns_resolvers: JString,
     dns_local: JString,
     dns_cache_enabled: bool,
@@ -961,10 +971,10 @@ fn start_masque(
         return 0;
     }
 
-    let Some(cert_path) = read_string(env, cert_path) else {
+    let Some(cert_pem) = read_string(env, cert_pem) else {
         return 0;
     };
-    let Some(key_path) = read_string(env, key_path) else {
+    let Some(key_pem) = read_string(env, key_pem) else {
         return 0;
     };
     let Some(peer_host) = read_string(env, peer_address) else {
@@ -976,8 +986,6 @@ fn start_masque(
     let Some(sni) = read_string(env, sni) else {
         return 0;
     };
-    let endpoint_pub_key_pem =
-        read_string(env, endpoint_pub_key_pem).filter(|value| !value.trim().is_empty());
 
     let peer_ip: IpAddr = match peer_host.parse() {
         Ok(value) => value,
@@ -993,12 +1001,11 @@ fn start_masque(
     let config = masque::MasqueConfig {
         tun_fd,
         udp_fd,
-        cert_path,
-        key_path,
+        cert_pem,
+        key_pem,
         peer,
         local,
         sni,
-        endpoint_pub_key_pem,
         dns_resolvers: read_string(env, dns_resolvers).unwrap_or_default(),
         dns_local: read_string(env, dns_local).unwrap_or_default(),
         dns_cache_enabled,
@@ -1048,13 +1055,9 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stop<'local>(
         return;
     }
 
-    let mut boxed = unsafe { Box::from_raw(handle as *mut Handle) };
-    boxed.stop.store(true, Ordering::Relaxed);
-    if let Some(thread) = boxed.thread.take() {
-        let _ = thread.join();
-    }
-    boxed.alive.store(false, Ordering::Relaxed);
-    std::mem::forget(boxed);
+    let boxed = unsafe { Box::from_raw(handle as *mut Handle) };
+    boxed.shutdown();
+    // Dropping the Box frees the handle; it must not be used again after stop.
 }
 
 #[no_mangle]
@@ -1180,6 +1183,29 @@ pub extern "system" fn Java_app_lintas_core_NativeCore_stats<'local>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_releases_handle_resources() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let alive = Arc::new(AtomicBool::new(true));
+        let weak_stop = Arc::downgrade(&stop);
+        let handle = Handle {
+            stop: stop.clone(),
+            stats: Arc::new(Stats::new()),
+            alive: alive.clone(),
+            last_error: Arc::new(Mutex::new(None)),
+            thread: None,
+        };
+
+        handle.shutdown();
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(!alive.load(Ordering::Relaxed));
+        drop(stop);
+        assert!(
+            weak_stop.upgrade().is_none(),
+            "stopping a handle must drop it instead of leaking its Arc state"
+        );
+    }
 
     #[test]
     fn recovery_window_arms_once_and_expires() {

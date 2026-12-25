@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
+import app.lintas.net.createBoundSocket
 import java.net.InetAddress
 import java.net.Socket
 import javax.net.SocketFactory
@@ -75,9 +76,8 @@ object UpdateNetwork {
      * default route, which while a tunnel is up is the TUN device.
      */
     fun socketFactory(network: Network): SocketFactory = object : SocketFactory() {
-        override fun createSocket(): Socket = Socket().apply {
-            runCatching { network.bindSocket(this) }
-        }
+        override fun createSocket(): Socket =
+            createBoundSocket(network) { active, socket -> active.bindSocket(socket) }
 
         override fun createSocket(host: String?, port: Int): Socket =
             createSocket().apply { connect(java.net.InetSocketAddress(host, port)) }

@@ -37,19 +37,22 @@ public final class NativeCore {
     public static native long startMasque(
             int tunFd,
             int udpFd,
-            String certPath,
-            String keyPath,
+            String certificatePem,
+            String privateKeyPem,
             String peerAddress,
             int peerPort,
             String localAddress,
             int localPort,
             String sni,
-            String endpointPublicKeyPem,
             String dnsResolvers,
             String dnsLocalAddress,
             boolean dnsCacheEnabled
     );
 
+    /**
+     * Stops the native transport and releases its handle. The handle is invalid
+     * after this call and must not be passed to any other method again.
+     */
     public static native void stop(long handle);
 
     public static native boolean isRunning(long handle);

@@ -69,6 +69,25 @@ LINTAS_STORE_PASS="$store_pass" LINTAS_KEY_PASS="$key_pass" \
 Build the Rust core before Gradle whenever `core/` changed; Gradle does not
 build it.
 
+Release identity (`lintasVersionCode` and `lintasVersionName`) lives in
+`gradle.properties`. Validate it against `CHANGELOG.md`, tags, and the built
+APK before publishing:
+
+```bash
+./scripts/check-release.sh --apk app/build/outputs/apk/release/app-release-unsigned.apk
+```
+
+CI (`.github/workflows/ci.yml`) runs the Rust tests, Kotlin unit tests,
+`lintDebug`, `assembleRelease`, and the release metadata check on pushes, tags,
+and pull requests. Every run uploads the release APK and a generated
+`CHANGELOG.generated.md` artifact. If the repository secrets
+`LINTAS_KEYSTORE_BASE64`, `LINTAS_STORE_PASSWORD`, and `LINTAS_KEY_PASSWORD`
+are configured, CI signs the APK with key alias `lintas`; otherwise it uploads
+the unsigned APK. On pushes to `main`, CI updates the auto-managed
+`## Unreleased` block in `CHANGELOG.md` and commits it with `[skip ci]` only
+when the generated block changed. Release tags still require the manual
+CHANGELOG entry and release notes described below.
+
 ## Release notes
 
 The GitHub release body is user-facing copy, so it is written in Indonesian,
@@ -124,9 +143,11 @@ Rules:
 - Every number comes from a measurement. If something was not measured, write
   it under `Belum diverifikasi` rather than estimating; the section is required
   even when its answer is "tidak ada".
-- `SHA256SUMS` lists every release, so a user who downloads one APK has no line
-  to match. Copy this version's line into the body. File names in that file are
-  bare, without the `dist/` prefix.
+- `dist/SHA256SUMS` must cover every local `dist/lintas-*.apk` and match each
+  file. Refresh it with
+  `(cd dist && sha256sum lintas-*.apk | sort -k2 -V > SHA256SUMS)` and copy
+  this version's line into the body. File names in that file are bare, without
+  the `dist/` prefix. Run `./scripts/check-release.sh` before publishing.
 
 Gather the two hashes the body needs:
 
@@ -178,13 +199,16 @@ sha256sum -c --ignore-missing SHA256SUMS
 
 - `app/src/main/java/app/lintas/vpn/LintasVpnService.kt` — VpnService, reconnect
   state machine, transport lifecycle, hold/backoff, notifications.
+- `app/src/main/java/app/lintas/vpn/SessionState.kt` — transition epoch and
+  session/hold state machine used by the service.
 - `app/src/main/java/app/lintas/vpn/VpnController.kt` — `TunnelState` published
   to the UI.
 - `app/src/main/java/app/lintas/vpn/UnderlyingNetworkMonitor.kt` — usable
   underlying network snapshot.
 - `app/src/main/java/app/lintas/warp/` — WARP registration, identity, endpoint
   resolution and candidate ordering.
-- `app/src/main/java/app/lintas/ui/LintasApp.kt` — the four-page paper UI.
+- `app/src/main/java/app/lintas/ui/expressive/App.kt` — the four-page Material 3
+  Expressive UI.
 - `core/src/lib.rs` — JNI surface, WireGuard transport loop.
 - `core/src/masque.rs` — QUIC/HTTP3 CONNECT-IP transport via quiche.
 

@@ -1,8 +1,10 @@
 # Lintas — Pembaruan aplikasi sendiri
 
 Tanggal: 2026-11-23
-Status: diimplementasikan; verifikasi perangkat lulus; dirilis sebagai 1.0.7
-Target rilis: 1.0.7 (versionCode 17)
+Status: **digantikan (superseded).** Unduhan dan pemasangan APK di dalam
+aplikasi dihapus pada rilis 1.0.11; aplikasi sekarang hanya membuka halaman
+rilis GitHub di browser. Lihat README bagian "Update checks".
+Target rilis asli: 1.0.7 (versionCode 17)
 
 ## Tujuan
 

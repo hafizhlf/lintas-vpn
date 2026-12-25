@@ -1,5 +1,9 @@
 # Lintas Self-Update Implementation Plan
 
+> **Superseded:** the in-app downloader/installer was removed in release
+> 1.0.11. The current update check only opens the GitHub release page in the
+> browser; do not follow the installer tasks in this historical plan.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add an in-app updater that checks GitHub Releases, downloads the APK, verifies its authenticity and version, and opens the Android installer.

@@ -84,12 +84,11 @@ const CONGESTION_CONTROL: &str = "cubic";
 pub struct MasqueConfig {
     pub tun_fd: i32,
     pub udp_fd: i32,
-    pub cert_path: String,
-    pub key_path: String,
+    pub cert_pem: String,
+    pub key_pem: String,
     pub peer: SocketAddr,
     pub local: SocketAddr,
     pub sni: String,
-    pub endpoint_pub_key_pem: Option<String>,
     pub dns_resolvers: String,
     pub dns_local: String,
     pub dns_cache_enabled: bool,
@@ -162,114 +161,63 @@ const ENDPOINT_PINS: &[EndpointPin] = &[
     },
 ];
 
-/// Host name the endpoint certificate is issued for, used as SNI.
-const MASQUE_ENDPOINT_NAME: &str = "masque.cloudflareclient.com";
-
-/// Where Android keeps the system trust anchors. `/etc/ssl/certs` (what
-/// OpenSSL's defaults point at) does not exist on Android.
-const ANDROID_CA_DIRECTORIES: &[&str] = &[
-    "/system/etc/security/cacerts",
-    "/apex/com.android.conscrypt/cacerts",
-];
-
-/// A caller-supplied pin, so a rotated key can be accepted without a build.
-///
-/// `Some(hex)`: accept only that key. `Some("none")`: fall back to platform CA
-/// validation. `None`: the built-in set.
-fn parse_pin_override(pin: Option<&str>) -> Result<PinPolicy> {
-    let Some(pin) = pin.map(str::trim).filter(|value| !value.is_empty()) else {
-        return Ok(PinPolicy::Pinned);
-    };
-    if pin.eq_ignore_ascii_case("none") {
-        return Ok(PinPolicy::ChainVerified);
-    }
-    let raw = decode_hex(pin)
-        .ok_or_else(|| anyhow::anyhow!("MASQUE endpoint pin must be 64 hex characters"))?;
-    if raw.len() != 32 {
-        bail!(
-            "MASQUE endpoint pin must be a 32-byte SHA-256, got {} bytes",
-            raw.len()
-        );
-    }
-    Ok(PinPolicy::SingleKey(
-        raw.try_into().expect("length checked"),
-    ))
-}
-
-enum PinPolicy {
-    /// Match against the built-in key set.
-    Pinned,
-    /// Only this key is accepted.
-    SingleKey([u8; 32]),
-    /// Public CA validation; used only if the endpoint moves to a real CA.
-    ChainVerified,
-}
-
 /// Builds the TLS context with pin verification installed as a callback, then
 /// hands it to quiche. The callback runs during the handshake, so a bad key
 /// fails the connection before any application data is queued.
-fn build_quic_config(pin: Option<&str>) -> Result<quiche::Config> {
-    let policy = parse_pin_override(pin)?;
-
+///
+/// The client certificate and private key are parsed from memory so the key
+/// never has to be written to a temporary file on disk.
+fn build_quic_config(cert_pem: &str, key_pem: &str) -> Result<quiche::Config> {
     let mut builder = boring::ssl::SslContextBuilder::new(boring::ssl::SslMethod::tls())
         .map_err(|e| anyhow::anyhow!("ssl context: {e}"))?;
     builder
         .set_min_proto_version(Some(boring::ssl::SslVersion::TLS1_3))
         .map_err(|e| anyhow::anyhow!("TLS min version: {e}"))?;
 
-    match policy {
-        PinPolicy::ChainVerified => {
-            for directory in ANDROID_CA_DIRECTORIES {
-                if std::path::Path::new(directory).is_dir() {
-                    builder
-                        .set_ca_file(join_ca_bundle(directory))
-                        .map_err(|e| anyhow::anyhow!("load CA store: {e}"))?;
-                }
-            }
-            builder.set_verify(boring::ssl::SslVerifyMode::PEER);
+    let cert = boring::x509::X509::from_pem(cert_pem.as_bytes())
+        .map_err(|_| anyhow::anyhow!("parse MASQUE certificate"))?;
+    builder
+        .set_certificate(&cert)
+        .map_err(|e| anyhow::anyhow!("set MASQUE certificate: {e}"))?;
+    let key = boring::pkey::PKey::private_key_from_pem(key_pem.as_bytes())
+        .map_err(|_| anyhow::anyhow!("parse MASQUE private key"))?;
+    builder
+        .set_private_key(&key)
+        .map_err(|e| anyhow::anyhow!("set MASQUE private key: {e}"))?;
+
+    builder.set_custom_verify_callback(boring::ssl::SslVerifyMode::PEER, move |ssl| {
+        let cert = ssl.peer_certificate().ok_or_else(|| {
+            boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::CERTIFICATE_UNOBTAINABLE)
+        })?;
+        let spki = cert
+            .public_key()
+            .and_then(|key| key.public_key_to_der())
+            .map_err(|_| {
+                boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
+            })?;
+        let digest = ring::digest::digest(&SHA256, &spki);
+        if ENDPOINT_PINS
+            .iter()
+            .any(|pin| pin.spki_sha256 == digest.as_ref())
+        {
+            return Ok(());
         }
-        PinPolicy::Pinned | PinPolicy::SingleKey(_) => {
-            let pins: Vec<[u8; 32]> = match policy {
-                PinPolicy::SingleKey(key) => vec![key],
-                _ => ENDPOINT_PINS.iter().map(|pin| pin.spki_sha256).collect(),
-            };
-            builder.set_custom_verify_callback(boring::ssl::SslVerifyMode::PEER, move |ssl| {
-                let cert = ssl.peer_certificate().ok_or_else(|| {
-                    boring::ssl::SslVerifyError::Invalid(
-                        boring::ssl::SslAlert::CERTIFICATE_UNOBTAINABLE,
-                    )
-                })?;
-                let spki = cert
-                    .public_key()
-                    .and_then(|key| key.public_key_to_der())
-                    .map_err(|_| {
-                        boring::ssl::SslVerifyError::Invalid(boring::ssl::SslAlert::INTERNAL_ERROR)
-                    })?;
-                let digest = ring::digest::digest(&SHA256, &spki);
-                if pins.iter().any(|pin| pin == digest.as_ref()) {
-                    return Ok(());
-                }
-                crate::logcat(&format!(
-                    "masque: pinned key mismatch, got {}",
-                    base64_encode(digest.as_ref())
-                ));
-                Err(boring::ssl::SslVerifyError::Invalid(
-                    boring::ssl::SslAlert::BAD_CERTIFICATE,
-                ))
-            });
-        }
-    }
+        let names = ENDPOINT_PINS
+            .iter()
+            .map(|pin| pin.name)
+            .collect::<Vec<_>>()
+            .join("; ");
+        crate::logcat(&format!(
+            "masque: pinned key mismatch, got {} (expected: {names})",
+            base64_encode(digest.as_ref())
+        ));
+        Err(boring::ssl::SslVerifyError::Invalid(
+            boring::ssl::SslAlert::BAD_CERTIFICATE,
+        ))
+    });
 
     quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, builder)
         .map_err(|e| anyhow::anyhow!("quiche config: {e}"))
-}
-
-/// Android stores roots as one PEM file per subject hash, not as a bundle;
-/// boring wants a single file, so point at the first readable one only when a
-/// real bundle is absent. Chain verification is a fallback path, so this is
-/// deliberately simple.
-fn join_ca_bundle(directory: &str) -> String {
-    format!("{directory}/cacert.pem")
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -296,39 +244,6 @@ fn base64_encode(bytes: &[u8]) -> String {
         });
     }
     out
-}
-
-fn decode_hex(value: &str) -> Option<Vec<u8>> {
-    let value = value.trim();
-    if value.len() % 2 != 0 {
-        return None;
-    }
-    (0..value.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
-        .collect()
-}
-
-fn decode_base64(value: &str) -> Option<Vec<u8>> {
-    // Minimal standard-alphabet decoder; pulling a crate in for this one check
-    // is not worth it.
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = Vec::with_capacity(value.len() * 3 / 4);
-    let mut buffer = 0u32;
-    let mut bits = 0u32;
-    for byte in value.bytes() {
-        if byte == b'=' || byte.is_ascii_whitespace() {
-            continue;
-        }
-        let index = ALPHABET.iter().position(|&c| c == byte)? as u32;
-        buffer = (buffer << 6) | index;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buffer >> bits) as u8);
-        }
-    }
-    Some(out)
 }
 
 /// Everything about the QUIC connection that does not depend on the tunnel's
@@ -367,14 +282,8 @@ fn prepare_quic_config(quic_config: &mut quiche::Config) -> Result<()> {
 pub fn run(config: MasqueConfig, stop: Arc<AtomicBool>, stats: Arc<Stats>) -> Result<()> {
     // Pins are checked by the TLS callback installed here, during the
     // handshake, so an impostor never completes the connection.
-    let mut quic_config = build_quic_config(config.endpoint_pub_key_pem.as_deref())?;
+    let mut quic_config = build_quic_config(&config.cert_pem, &config.key_pem)?;
     prepare_quic_config(&mut quic_config)?;
-    quic_config
-        .load_cert_chain_from_pem_file(&config.cert_path)
-        .map_err(|e| anyhow::anyhow!("load cert: {e}"))?;
-    quic_config
-        .load_priv_key_from_pem_file(&config.key_path)
-        .map_err(|e| anyhow::anyhow!("load key: {e}"))?;
 
     let mut scid_bytes = [0u8; quiche::MAX_CONN_ID_LEN];
     ring::rand::SystemRandom::new()
@@ -1254,47 +1163,33 @@ mod tests {
         );
     }
 
-    /// A rotated key can be supplied per connection as hex.
-    #[test]
-    fn a_hex_override_selects_a_single_key() {
-        let policy = parse_pin_override(Some(&"ab".repeat(32))).unwrap();
-        match policy {
-            PinPolicy::SingleKey(key) => assert_eq!(key, [0xab; 32]),
-            _ => panic!("expected a single-key policy"),
-        }
-        // Wrong length and non-hex input are refused rather than silently
-        // falling back to "no verification".
-        assert!(parse_pin_override(Some(&"ab".repeat(31))).is_err());
-        assert!(parse_pin_override(Some("not-hex")).is_err());
-    }
+    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBYTCCAQigAwIBAgIURRHt4ZW8tP55cAGEDm/zys7t5VswCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLbGludGFzLXRlc3QwIBcNMjYxMjI1MTczNjMxWhgPMjEyNjEy
+MDExNzM2MzFaMBYxFDASBgNVBAMMC2xpbnRhcy10ZXN0MFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEguLtqxzKR0abRqupd3FEVcmTrUfwwd8Y+Tw/jtilqNY+nERo
+An5IU0/59fat/xsIJAvmASMbqpMOomYFazdVIKMyMDAwHQYDVR0OBBYEFP3nDvJZ
+AQmQgrbXjlNK90xSVLJ8MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAw
+RAIgRS0xC6qA1JVw7Gc3GFlsIPvms3v/pS1SLezdwGboY34CIB3VBMoY90qyJvxZ
+9Zgt/3aqcVoXdFD8ATicBze4GelS
+-----END CERTIFICATE-----
+";
+    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgGXtPA/HFwF9RQ80J
+BHDZaaVD0GAHtPYYh2hM6ptTKAShRANCAASC4u2rHMpHRptGq6l3cURVyZOtR/DB
+3xj5PD+O2KWo1j6cRGgCfkhTT/n19q3/GwgkC+YBIxuqkw6iZgVrN1Ug
+-----END PRIVATE KEY-----
+";
 
-    /// "none" selects platform CA validation explicitly.
-    #[test]
-    fn chain_verification_is_an_explicit_choice() {
-        assert!(matches!(
-            parse_pin_override(Some("none")).unwrap(),
-            PinPolicy::ChainVerified
-        ));
-        // No override means the built-in pin set, never "no verification".
-        assert!(matches!(
-            parse_pin_override(None).unwrap(),
-            PinPolicy::Pinned
-        ));
-    }
-
-    /// The SNI must be the name the endpoint certificate is issued for. Sending
-    /// a different name was a real bug: the old value never matched.
-    #[test]
-    fn the_sni_matches_the_endpoint_certificate() {
-        assert_eq!(MASQUE_ENDPOINT_NAME, "masque.cloudflareclient.com");
-    }
-
-    /// The TLS context must actually carry the callback; a config built
-    /// without one is the unauthenticated state this replaced.
+    /// The TLS context must actually carry the callback and the client
+    /// credentials parsed from memory; a config built without them is the
+    /// unauthenticated state this replaced.
     #[test]
     fn the_built_config_is_usable() {
-        build_quic_config(None).expect("built-in pins must produce a config");
-        build_quic_config(Some("none")).expect("chain verification must produce a config");
+        build_quic_config(TEST_CERT_PEM, TEST_KEY_PEM)
+            .expect("built-in pins and in-memory credentials must produce a config");
+        assert!(build_quic_config("not a cert", TEST_KEY_PEM).is_err());
+        assert!(build_quic_config(TEST_CERT_PEM, "not a key").is_err());
         assert_eq!(IDLE_TIMEOUT_MS, 120_000);
         assert_eq!(DGRAM_QUEUE_LEN, 1024);
     }

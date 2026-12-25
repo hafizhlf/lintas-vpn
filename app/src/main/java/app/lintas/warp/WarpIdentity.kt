@@ -26,6 +26,8 @@ data class WarpIdentity(
     val masqueEndpointHost: String = "",
     val masqueEndpointPort: Int = 0,
     val masqueEndpointPublicKeyPem: String? = null,
+    /** Incremented by [WarpIdentityStore] on every save; used to discard stale responses. */
+    val revision: Long = 0L,
 ) {
     val hasMasqueCredentials: Boolean
         get() = !masqueCertificatePem.isNullOrBlank() && !masquePrivateKeyPem.isNullOrBlank()
@@ -67,6 +69,7 @@ data class WarpIdentity(
         put("masqueEndpointHost", masqueEndpointHost)
         put("masqueEndpointPort", masqueEndpointPort)
         put("masqueEndpointPublicKeyPem", masqueEndpointPublicKeyPem ?: JSONObject.NULL)
+        put("revision", revision)
     }.toString()
 
     companion object {
@@ -96,6 +99,7 @@ data class WarpIdentity(
                 masqueEndpointHost = json.optString("masqueEndpointHost"),
                 masqueEndpointPort = json.optInt("masqueEndpointPort", 0),
                 masqueEndpointPublicKeyPem = if (json.isNull("masqueEndpointPublicKeyPem")) null else json.optString("masqueEndpointPublicKeyPem").takeIf { it.isNotBlank() },
+                revision = json.optLong("revision", 0L),
             )
         }.getOrNull()
     }

@@ -1,6 +1,7 @@
 package app.lintas.warp
 
 import android.content.Context
+import app.lintas.update.UpdateNetwork
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,6 +51,7 @@ object WarpController {
         val appContext = context.applicationContext
         scope.launch {
             runCatching { WarpIdentityStore.clearLegacyMasque(appContext) }
+            MasqueCredentialFiles.cleanupLegacy(appContext)
             val identity = runCatching { WarpIdentityStore.load(appContext) }.getOrNull()
             _state.value = stateFor(identity)
             if (identity != null) checkStatus(appContext)
@@ -73,41 +75,61 @@ object WarpController {
         )
     }
 
+    private fun currentState(context: Context): WarpState =
+        stateFor(runCatching { WarpIdentityStore.load(context) }.getOrNull())
+
+    /**
+     * API calls must leave through the underlying (non-VPN) network. The
+     * service keeps the same pointer fresh while a tunnel is up; setting it
+     * here covers registration and account actions before the service starts.
+     */
+    private fun prepareNetwork(context: Context) {
+        WarpApiClient.network = runCatching { UpdateNetwork.underlying(context) }.getOrNull()
+    }
+
     fun register(context: Context) {
         if (_state.value.status == WarpStatus.REGISTERING || _state.value.status == WarpStatus.ENROLLING) return
         val appContext = context.applicationContext
         _state.update { it.copy(status = WarpStatus.REGISTERING, error = null) }
         scope.launch {
+            prepareNetwork(appContext)
             runCatching { WarpApiClient.register() }
                 .onSuccess { base ->
-                    runCatching { WarpIdentityStore.save(appContext, base) }
-                        .onFailure { error ->
-                            _state.value = WarpState(
-                                WarpStatus.ERROR,
-                                base,
-                                "Gagal menyimpan identitas: ${error.message}",
-                            )
-                            return@onSuccess
-                        }
-                    _state.value = WarpState(WarpStatus.ENROLLING, base)
-                    runCatching { WarpApiClient.enrollMasque(base) }
+                    val saved = runCatching { WarpIdentityStore.save(appContext, base) }
+                    val storedBase = saved.getOrNull()
+                    if (storedBase == null) {
+                        _state.value = WarpState(
+                            WarpStatus.ERROR,
+                            base,
+                            "Gagal menyimpan identitas: ${saved.exceptionOrNull()?.message}",
+                        )
+                        return@onSuccess
+                    }
+                    _state.value = WarpState(WarpStatus.ENROLLING, storedBase)
+                    runCatching { WarpApiClient.enrollMasque(storedBase) }
                         .onSuccess { combined ->
-                            runCatching { WarpIdentityStore.save(appContext, combined) }
-                                .onSuccess {
-                                    _state.value = WarpState(WarpStatus.READY, combined)
+                            val merged = runCatching {
+                                WarpIdentityStore.update(appContext) { latest ->
+                                    WarpIdentityMerge.masqueEnrolled(latest, storedBase, combined)
                                 }
-                                .onFailure { error ->
-                                    _state.value = WarpState(
-                                        WarpStatus.ERROR,
-                                        combined,
-                                        "Gagal menyimpan kredensial: ${error.message}",
-                                    )
-                                }
+                            }
+                            val stored = merged.getOrNull()
+                            when {
+                                merged.isFailure -> _state.value = WarpState(
+                                    WarpStatus.READY,
+                                    storedBase,
+                                    "Gagal menyimpan kredensial: ${merged.exceptionOrNull()?.message}",
+                                )
+
+                                stored == null -> _state.value = currentState(appContext)
+
+                                else -> _state.value = WarpState(WarpStatus.READY, stored)
+                            }
                         }
                         .onFailure { error ->
                             _state.value = WarpState(
                                 WarpStatus.REGISTERED,
-                                base,
+                                storedBase,
                                 "WireGuard siap. MASQUE belum siap: ${error.message}",
                             )
                         }
@@ -129,19 +151,25 @@ object WarpController {
         val appContext = context.applicationContext
         _state.update { it.copy(status = WarpStatus.ENROLLING, error = null) }
         scope.launch {
+            prepareNetwork(appContext)
             runCatching { WarpApiClient.enrollMasque(identity) }
                 .onSuccess { updated ->
-                    runCatching { WarpIdentityStore.save(appContext, updated) }
-                        .onSuccess {
-                            _state.value = WarpState(WarpStatus.READY, updated)
+                    val merged = runCatching {
+                        WarpIdentityStore.update(appContext) { latest ->
+                            WarpIdentityMerge.masqueEnrolled(latest, identity, updated)
                         }
-                        .onFailure { error ->
-                            _state.value = WarpState(
-                                WarpStatus.ERROR,
-                                updated,
-                                "Gagal menyimpan kredensial: ${error.message}",
-                            )
-                        }
+                    }
+                    val stored = merged.getOrNull()
+                    when {
+                        merged.isFailure -> _state.value = WarpState(
+                            WarpStatus.ERROR,
+                            identity,
+                            "Gagal menyimpan kredensial: ${merged.exceptionOrNull()?.message}",
+                        )
+
+                        stored == null -> _state.value = currentState(appContext)
+                        else -> _state.value = WarpState(WarpStatus.READY, stored)
+                    }
                 }
                 .onFailure { error ->
                     _state.update {
@@ -160,18 +188,30 @@ object WarpController {
         val appContext = context.applicationContext
         _warpPlus.value = WarpPlusState(busy = true)
         scope.launch {
+            prepareNetwork(appContext)
             runCatching { WarpApiClient.applyLicense(identity, licenseKey) }
                 .onSuccess { updated ->
-                    runCatching { WarpIdentityStore.save(appContext, updated) }
-                        .onSuccess {
-                            _state.value = stateFor(updated)
+                    val merged = runCatching {
+                        WarpIdentityStore.update(appContext) { latest ->
+                            WarpIdentityMerge.licenseActivated(latest, updated)
+                        }
+                    }
+                    val stored = merged.getOrNull()
+                    when {
+                        merged.isFailure -> _warpPlus.value = WarpPlusState(
+                            error = "Gagal menyimpan lisensi: ${merged.exceptionOrNull()?.message}",
+                        )
+
+                        stored == null -> {
+                            _state.value = currentState(appContext)
+                            _warpPlus.value = WarpPlusState(error = "Identitas WARP berubah. Coba lagi.")
+                        }
+
+                        else -> {
+                            _state.value = stateFor(stored)
                             _warpPlus.value = WarpPlusState(success = true)
                         }
-                        .onFailure { error ->
-                            _warpPlus.value = WarpPlusState(
-                                error = "Gagal menyimpan lisensi: ${error.message}",
-                            )
-                        }
+                    }
                 }
                 .onFailure { error ->
                     _warpPlus.value = WarpPlusState(
@@ -191,19 +231,43 @@ object WarpController {
         val appContext = context.applicationContext
         _check.value = WarpCheckState(checking = true)
         scope.launch {
+            prepareNetwork(appContext)
             runCatching { WarpApiClient.fetchAccount(identity) }
                 .onSuccess { updated ->
-                    if (_state.value.identity?.deviceId != identity.deviceId) return@onSuccess
-                    runCatching { WarpIdentityStore.save(appContext, updated) }
-                        .onSuccess {
-                            _state.value = stateFor(updated)
-                            _check.value = WarpCheckState(checkedAt = System.currentTimeMillis())
-                        }
-                        .onFailure { error ->
-                            _check.value = WarpCheckState(
-                                error = "Gagal menyimpan status: ${error.message}",
+                    val merged = runCatching {
+                        WarpIdentityStore.update(appContext) { latest ->
+                            WarpIdentityMerge.accountStatus(
+                                latest,
+                                identity.deviceId,
+                                identity.revision,
+                                updated,
                             )
                         }
+                    }
+                    val stored = merged.getOrNull()
+                    when {
+                        merged.isFailure -> _check.value = WarpCheckState(
+                            error = "Gagal menyimpan status: ${merged.exceptionOrNull()?.message}",
+                        )
+
+                        stored == null -> {
+                            // The identity changed while the request was in
+                            // flight (or was reset): never overwrite newer
+                            // credentials with this stale account snapshot.
+                            val latest = runCatching { WarpIdentityStore.load(appContext) }.getOrNull()
+                            _state.value = stateFor(latest)
+                            _check.value = if (latest?.deviceId == identity.deviceId) {
+                                WarpCheckState(checkedAt = System.currentTimeMillis())
+                            } else {
+                                WarpCheckState()
+                            }
+                        }
+
+                        else -> {
+                            _state.value = stateFor(stored)
+                            _check.value = WarpCheckState(checkedAt = System.currentTimeMillis())
+                        }
+                    }
                 }
                 .onFailure { error ->
                     if (_state.value.identity?.deviceId != identity.deviceId) return@onFailure
@@ -218,6 +282,7 @@ object WarpController {
         val appContext = context.applicationContext
         scope.launch {
             runCatching { WarpIdentityStore.clear(appContext) }
+            MasqueCredentialFiles.cleanupLegacy(appContext)
             _check.value = WarpCheckState()
             _state.value = WarpState()
         }

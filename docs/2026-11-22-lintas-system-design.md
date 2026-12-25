@@ -4,7 +4,7 @@
 **Tanggal:** 22 November 2026  
 **Produk:** Klien MASQUE Android dengan dukungan Cloudflare WARP  
 **Nama produk:** Lintas (final)  
-**Platform v1:** Android 16 (target SDK 36), minSdk 29  
+**Platform v1:** Android 17 (target SDK 37, compile SDK 37.1), minSdk 29\
 **Lisensi:** GPL-3.0 (open source)  
 **Mockup terkait:** `mockups/lintas.html`
 
@@ -40,7 +40,7 @@ Dokumen ini adalah desain sistem, bukan rencana implementasi detail.
 6. Nama produk: **Lintas** (final). Copy dan arah visual masih bisa disempurnakan.
 7. **Lisensi:** proyek open source dengan **GPL-3.0**. Aether berlisensi AGPL-3.0; jika diintegrasikan, seluruh combined work harus AGPL. V1 memilih core baru tanpa Aether.
 8. API registrasi WARP consumer tidak sepenuhnya didokumentasikan dan bisa berubah; patuhi ToS Cloudflare dan rate limit.
-9. **Android 16 (API 36)** menjadi target SDK/compile SDK; **minSdk 29** (Android 10).
+9. **Android 17 (API 37)** menjadi target SDK/compile SDK (compile SDK 37.1); **minSdk 29** (Android 10).
 10. Perangkat uji utama saat ini: **Poco X8 Pro Max (HyperOS, Android 16)**. Ini satu perangkat fisik; emulator dan device farm tetap diperlukan.
 11. Tidak ada akun, subscription, atau billing di v1.
 
@@ -624,7 +624,7 @@ cd ..
 - MASQUE memakai quiche + BoringSSL; build Android memerlukan NDK/CMake dan waktu kompilasi lebih lama.
 - Runtime verification: install di Poco X8 Pro Max; WireGuard dan MASQUE masing-masing menghasilkan `warp=on`, `colo=SIN`, dan HTTP/3 di `https://www.cloudflare.com/cdn-cgi/trace`.
 - Network handover: Wi-Fi ↔ seluler hanya me-restart transport/socket; TUN/VPN interface tetap terbuka sehingga koneksi TCP yang sudah ada tidak ikut diputus.
-- JDK 21, Android SDK 36, Gradle wrapper 8.11.1, Rust stable, dan `cargo-ndk` diperlukan.
+- JDK 21, Android SDK 37.1, Gradle wrapper 9.8.1, Rust stable, dan `cargo-ndk` diperlukan.
 - Debug APK memakai debug signing; release GitHub butuh keystore terpisah.
 - Debug APK lebih besar karena berisi dua ABI dan icon set; release/minified akan lebih kecil.
 

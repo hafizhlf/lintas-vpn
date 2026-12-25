@@ -2,6 +2,7 @@ package app.lintas.update
 
 import android.content.Context
 import android.net.Network
+import app.lintas.net.resolveOnUnderlying
 import app.lintas.vpn.DiagnosticLog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -61,20 +62,16 @@ object UpdateApi {
     private const val CONNECT_TIMEOUT_SECONDS = 15L
     private const val READ_TIMEOUT_SECONDS = 30L
 
-    private fun client(network: Network?): OkHttpClient {
-        val builder = OkHttpClient.Builder()
+    private fun client(network: Network): OkHttpClient =
+        OkHttpClient.Builder()
             .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        if (network == null) return builder.build()
-        return builder
             .socketFactory(UpdateNetwork.socketFactory(network))
             .dns(object : Dns {
-                override fun lookup(hostname: String): List<InetAddress> = runCatching {
-                    network.getAllByName(hostname).toList()
-                }.getOrElse { Dns.SYSTEM.lookup(hostname) }
+                override fun lookup(hostname: String): List<InetAddress> =
+                    resolveOnUnderlying(network) { active -> active.getAllByName(hostname).toList() }
             })
             .build()
-    }
 
     fun releasePageUrl(tag: String): String =
         "https://github.com/$REPO/releases/tag/$tag"
@@ -119,7 +116,10 @@ object UpdateApi {
         // shared, so a check through the tunnel can be refused with 429 while
         // this device sent one request.
         val network = runCatching { UpdateNetwork.underlying(context) }.getOrNull()
-        DiagnosticLog.log("UPDATE", "check via ${network?.toString() ?: "default route"}")
+        DiagnosticLog.log("UPDATE", "check via ${network?.toString() ?: "none"}")
+        if (network == null) {
+            throw UpdateException.Network("Tidak ada koneksi internet di luar VPN.")
+        }
         try {
             client(network).newCall(request).execute().use { response ->
                 val rateLimit = rateLimitInfo(
