@@ -7,6 +7,25 @@
 - Harden VPN lifecycle and automate release CI (d448807)
 <!-- generated-changelog:end -->
 
+## 1.1.5 - 2026-12-26
+
+- Serialize transport transitions with a session epoch so switching protocol
+  during a reconnect cannot close the tunnel or leak a native handle.
+- Parse the MASQUE private key in memory instead of writing plaintext PEM files
+  to cache, remove stale legacy key files, and make native stop release its
+  handle.
+- Remove the unused MASQUE pin override path that could abort on malformed
+  input and lacked hostname verification.
+- Merge WARP identity updates atomically by revision so stale account status
+  responses cannot revert WARP+ licenses or MASQUE enrollment.
+- Fail WARP API, endpoint DNS, and update checks when no underlying network is
+  available instead of silently routing through the tunnel.
+- Add state-machine, identity-merge, and routing tests; enable R8 and resource
+  shrinking (unsigned release APK 67.0 MB -> 13.0 MB).
+- Add GitHub Actions CI that builds release APK artifacts, optionally signs
+  them when signing secrets are configured, and maintains an auto-generated
+  changelog.
+
 ## 1.1.4 - 2026-12-13
 
 - Move DNS settings from a dialog to a full page. A summary card follows the
