@@ -3,7 +3,8 @@
 <!-- generated-changelog:start -->
 ## Unreleased
 
-_No unreleased changes._
+- Fix CI Android SDK setup (2263e35)
+- Harden VPN lifecycle and automate release CI (d448807)
 <!-- generated-changelog:end -->
 
 ## 1.1.4 - 2026-12-13
