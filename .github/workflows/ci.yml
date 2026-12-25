@@ -46,11 +46,20 @@ jobs:
           java-version: "21"
       - name: Install native build dependencies
         run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
-      - uses: android-actions/setup-android@v3
-      - name: Install NDK
+      - name: Install Android NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;27.0.12077973" > /dev/null
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          if [[ -z "$sdk" || ! -d "$sdk" ]]; then
+            echo "Android SDK not found" >&2
+            exit 1
+          fi
+          sdkmanager=$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          if [[ -z "$sdkmanager" ]]; then
+            echo "sdkmanager not found under $sdk" >&2
+            exit 1
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || true
+          "$sdkmanager" --sdk_root="$sdk" "ndk;27.0.12077973" > /dev/null
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
