@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.6 - 2026-12-26
+
+- Restrict WireGuard to UDP port 2408 only; fallback ports 500, 1701, and
+  4500 are no longer attempted.
+- Split GitHub Actions into CI (tests, lint, and debug build) and tag-driven
+  CD (build, sign, and attach the APK and `SHA256SUMS` to a draft release).
+- Remove the automatic changelog generator and CI changelog commits.
+
 ## 1.1.5 - 2026-12-26
 
 - Serialize transport transitions with a session epoch so switching protocol
