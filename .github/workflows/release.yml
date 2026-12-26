@@ -1,0 +1,127 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build, sign, and publish APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install native build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake libclang-dev
+      - name: Install Android NDK
+        run: |
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          if [[ -z "$sdk" || ! -d "$sdk" ]]; then
+            echo "Android SDK not found" >&2
+            exit 1
+          fi
+          sdkmanager=$(find "$sdk/cmdline-tools" -path '*/bin/sdkmanager' -type f | sort -V | tail -1)
+          if [[ -z "$sdkmanager" ]]; then
+            echo "sdkmanager not found under $sdk" >&2
+            exit 1
+          fi
+          yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || true
+          "$sdkmanager" --sdk_root="$sdk" "ndk;27.0.12077973" > /dev/null
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: core
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked --version 4.1.2
+      - name: Build Rust core for Android
+        run: |
+          export ANDROID_NDK_HOME="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/ndk/27.0.12077973"
+          cd core
+          cargo ndk -t arm64-v8a -t x86_64 -P 29 -o ../app/src/main/jniLibs build --release
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+            ../app/src/main/jniLibs/arm64-v8a/
+          cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so" \
+            ../app/src/main/jniLibs/x86_64/
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Unit tests, lint, release build
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --console=plain
+      - name: Check release metadata and APK version
+        run: ./scripts/check-release.sh --apk app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Verify native libraries are packaged
+        run: |
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          unzip -l "$apk" | grep -q 'lib/arm64-v8a/liblintas_core.so'
+          unzip -l "$apk" | grep -q 'lib/x86_64/liblintas_core.so'
+      - name: Sign release APK
+        env:
+          LINTAS_KEYSTORE_BASE64: ${{ secrets.LINTAS_KEYSTORE_BASE64 }}
+          LINTAS_STORE_PASSWORD: ${{ secrets.LINTAS_STORE_PASSWORD }}
+          LINTAS_KEY_PASSWORD: ${{ secrets.LINTAS_KEY_PASSWORD }}
+        run: |
+          : "${LINTAS_KEYSTORE_BASE64:?missing LINTAS_KEYSTORE_BASE64 secret}"
+          : "${LINTAS_STORE_PASSWORD:?missing LINTAS_STORE_PASSWORD secret}"
+          : "${LINTAS_KEY_PASSWORD:?missing LINTAS_KEY_PASSWORD secret}"
+          version=$(sed -n 's/^lintasVersionName=//p' gradle.properties)
+          unsigned=app/build/outputs/apk/release/app-release-unsigned.apk
+          mkdir -p dist
+          keystore=$(mktemp)
+          trap 'rm -f "$keystore"' EXIT
+          printf '%s' "$LINTAS_KEYSTORE_BASE64" | base64 -d > "$keystore"
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          apksigner=$(find "$sdk" -path '*/build-tools/*/apksigner' -type f | sort -V | tail -1)
+          if [[ -z "$apksigner" ]]; then
+            echo "apksigner not found under $sdk" >&2
+            exit 1
+          fi
+          LINTAS_STORE_PASS="$LINTAS_STORE_PASSWORD" LINTAS_KEY_PASS="$LINTAS_KEY_PASSWORD" \
+            "$apksigner" sign \
+              --ks "$keystore" --ks-key-alias lintas \
+              --ks-pass env:LINTAS_STORE_PASS --key-pass env:LINTAS_KEY_PASS \
+              --out "dist/lintas-${version}.apk" "$unsigned"
+          certs=$(mktemp)
+          "$apksigner" verify --print-certs "dist/lintas-${version}.apk" > "$certs"
+          cert=$(grep 'SHA-256 digest' "$certs" | head -1 | sed 's/.*: //')
+          rm -f "$certs"
+          (cd dist && sha256sum "lintas-${version}.apk" > SHA256SUMS)
+          {
+            echo "### Lintas ${version}"
+            echo ""
+            echo "- Signer certificate SHA-256: \`${cert}\`"
+            echo "- APK SHA-256: \`$(cut -d' ' -f1 dist/SHA256SUMS)\`"
+            echo ""
+            echo '```text'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          ./scripts/check-release.sh --apk "dist/lintas-${version}.apk"
+      - name: Create or update draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^lintasVersionName=//p' gradle.properties)
+          apk="dist/lintas-${version}.apk"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft)
+            if [[ "$is_draft" != "true" ]]; then
+              echo "Release $TAG is already published; refusing to replace its assets." >&2
+              exit 1
+            fi
+            gh release upload "$TAG" "$apk" dist/SHA256SUMS --clobber
+          else
+            gh release create "$TAG" --draft --title "Lintas ${version}" \
+              --notes "Release notes belum diisi. Lengkapi sebelum publish." \
+              "$apk" dist/SHA256SUMS
+          fi

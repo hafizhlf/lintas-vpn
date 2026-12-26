@@ -1,12 +1,5 @@
 # Changelog
 
-<!-- generated-changelog:start -->
-## Unreleased
-
-- Fix CI Android SDK setup (2263e35)
-- Harden VPN lifecycle and automate release CI (d448807)
-<!-- generated-changelog:end -->
-
 ## 1.1.5 - 2026-12-26
 
 - Serialize transport transitions with a session epoch so switching protocol

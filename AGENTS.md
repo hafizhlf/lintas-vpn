@@ -78,15 +78,16 @@ APK before publishing:
 ```
 
 CI (`.github/workflows/ci.yml`) runs the Rust tests, Kotlin unit tests,
-`lintDebug`, `assembleRelease`, and the release metadata check on pushes, tags,
-and pull requests. Every run uploads the release APK and a generated
-`CHANGELOG.generated.md` artifact. If the repository secrets
-`LINTAS_KEYSTORE_BASE64`, `LINTAS_STORE_PASSWORD`, and `LINTAS_KEY_PASSWORD`
-are configured, CI signs the APK with key alias `lintas`; otherwise it uploads
-the unsigned APK. On pushes to `main`, CI updates the auto-managed
-`## Unreleased` block in `CHANGELOG.md` and commits it with `[skip ci]` only
-when the generated block changed. Release tags still require the manual
-CHANGELOG entry and release notes described below.
+`lintDebug`, `assembleDebug`, and the release metadata check on pushes to `main`
+and pull requests. It uploads no artifacts and does not write to the repository.
+
+CD (`.github/workflows/release.yml`) runs on pushes of `v*` tags. It builds the
+Rust core and release APK, runs the tests and lint, verifies the tag and
+`CHANGELOG.md` metadata, signs the APK with key alias `lintas`, and creates or
+updates a draft GitHub Release containing `lintas-<version>.apk` and
+`SHA256SUMS`. Signing requires the repository secrets
+`LINTAS_KEYSTORE_BASE64`, `LINTAS_STORE_PASSWORD`, and `LINTAS_KEY_PASSWORD`.
+Complete the draft's release notes as described below before publishing it.
 
 ## Release notes
 
@@ -149,7 +150,9 @@ Rules:
   this version's line into the body. File names in that file are bare, without
   the `dist/` prefix. Run `./scripts/check-release.sh` before publishing.
 
-Gather the two hashes the body needs:
+The Release workflow's job summary provides the signer certificate digest, APK
+SHA-256, and `SHA256SUMS` line for the tag build; use those values in the notes.
+For a local build, gather them with:
 
 ```bash
 sha256sum dist/lintas-<version>.apk
@@ -157,15 +160,19 @@ sha256sum dist/lintas-<version>.apk
   dist/lintas-<version>.apk | grep "SHA-256 digest"
 ```
 
-Publish the tag, the notes, the APK and `SHA256SUMS` together, then download the
-published assets back and check them, since a wrong hash in the body is a user
-following a command that fails. `gh` needs `-R` here because the check runs
-outside the repository:
+Push the tag to start CD; it builds, signs, and attaches `lintas-<version>.apk`
+and `SHA256SUMS` to a draft GitHub Release. Fill the draft with the notes, then
+publish it and download the published assets back and check them, since a wrong
+hash in the body is a user following a command that fails. `gh` needs `-R` here
+because the check runs outside the repository:
 
 ```bash
-gh release create v<version> --title "Lintas <version>" \
-  --notes-file /var/tmp/notes-<version>.md \
-  dist/lintas-<version>.apk dist/SHA256SUMS
+git tag v<version>
+git push origin v<version>
+
+# after the Release workflow finishes
+gh release edit v<version> -R hafizhlf/lintas-vpn \
+  --notes-file /var/tmp/notes-<version>.md --draft=false
 
 mkdir -p /var/tmp/verify-<version> && cd /var/tmp/verify-<version>
 gh release download v<version> -R hafizhlf/lintas-vpn

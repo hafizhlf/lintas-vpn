@@ -3,7 +3,6 @@ name: CI
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -32,14 +31,10 @@ jobs:
       - run: cargo test --locked --target x86_64-unknown-linux-gnu
 
   android:
-    name: Android tests, lint, release APK
+    name: Android tests, lint, build
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -78,72 +73,12 @@ jobs:
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so" \
             ../app/src/main/jniLibs/x86_64/
       - uses: gradle/actions/setup-gradle@v4
-      - name: Unit tests, lint, release build
-        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleRelease --console=plain
-      - name: Check release metadata and APK version
-        run: ./scripts/check-release.sh --apk app/build/outputs/apk/release/app-release-unsigned.apk
+      - name: Unit tests, lint, debug build
+        run: ./gradlew :app:testDebugUnitTest :app:lintDebug :app:assembleDebug --console=plain
+      - name: Check release metadata
+        run: ./scripts/check-release.sh --apk app/build/outputs/apk/debug/app-debug.apk
       - name: Verify native libraries are packaged
         run: |
-          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          apk=app/build/outputs/apk/debug/app-debug.apk
           unzip -l "$apk" | grep -q 'lib/arm64-v8a/liblintas_core.so'
           unzip -l "$apk" | grep -q 'lib/x86_64/liblintas_core.so'
-      - name: Generate changelog
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            python3 scripts/generate-changelog.py \
-              --tag "${GITHUB_REF_NAME}" \
-              --output dist/CHANGELOG.generated.md
-          else
-            python3 scripts/generate-changelog.py --output dist/CHANGELOG.generated.md
-          fi
-          cat dist/CHANGELOG.generated.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Update CHANGELOG.md on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          python3 scripts/generate-changelog.py --update-changelog
-          if git diff --quiet -- CHANGELOG.md; then
-            echo "changelog already up to date"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add CHANGELOG.md
-          git commit -m "chore: update generated changelog [skip ci]"
-          git push origin "HEAD:${GITHUB_REF_NAME}"
-      - name: Sign or prepare APK artifact
-        id: artifact
-        env:
-          LINTAS_KEYSTORE_BASE64: ${{ secrets.LINTAS_KEYSTORE_BASE64 }}
-          LINTAS_STORE_PASSWORD: ${{ secrets.LINTAS_STORE_PASSWORD }}
-          LINTAS_KEY_PASSWORD: ${{ secrets.LINTAS_KEY_PASSWORD }}
-        run: |
-          version=$(sed -n 's/^lintasVersionName=//p' gradle.properties)
-          unsigned=app/build/outputs/apk/release/app-release-unsigned.apk
-          mkdir -p dist
-          if [[ -n "$LINTAS_KEYSTORE_BASE64" && -n "$LINTAS_STORE_PASSWORD" && -n "$LINTAS_KEY_PASSWORD" ]]; then
-            keystore=$(mktemp)
-            trap 'rm -f "$keystore"' EXIT
-            printf '%s' "$LINTAS_KEYSTORE_BASE64" | base64 -d > "$keystore"
-            sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/opt/android-sdk}}"
-            apksigner=$(find "$sdk" -path '*/build-tools/*/apksigner' -type f | sort -V | tail -1)
-            LINTAS_STORE_PASS="$LINTAS_STORE_PASSWORD" LINTAS_KEY_PASS="$LINTAS_KEY_PASSWORD" \
-              "$apksigner" sign \
-                --ks "$keystore" --ks-key-alias lintas \
-                --ks-pass env:LINTAS_STORE_PASS --key-pass env:LINTAS_KEY_PASS \
-                --out "dist/lintas-${version}.apk" "$unsigned"
-            "$apksigner" verify "dist/lintas-${version}.apk"
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            cp "$unsigned" "dist/lintas-${version}-unsigned.apk"
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-          fi
-          (cd dist && name=$(ls lintas-"${version}"*.apk) && sha256sum "$name" > "$name.sha256")
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: lintas-${{ steps.artifact.outputs.version }}-${{ github.sha }}
-          path: |
-            dist/lintas-*.apk
-            dist/lintas-*.apk.sha256
-            dist/CHANGELOG.generated.md
-          if-no-files-found: error
