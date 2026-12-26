@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class WarpEndpointCandidatesTest {
-    @Test fun triesConfiguredHostPortsBeforeFallbackHost() {
+    @Test fun usesOnlyPort2408ForConfiguredAndFallbackHosts() {
         val identity = identity(host = "162.159.192.3", port = 2408)
 
         val candidates = warpEndpointCandidates(identity, limit = 6)
@@ -12,26 +12,26 @@ class WarpEndpointCandidatesTest {
         assertEquals(
             listOf(
                 WarpEndpoint("162.159.192.3", 2408),
-                WarpEndpoint("162.159.192.3", 500),
-                WarpEndpoint("162.159.192.3", 1701),
-                WarpEndpoint("162.159.192.3", 4500),
                 WarpEndpoint(WARP_FALLBACK_HOST, 2408),
-                WarpEndpoint(WARP_FALLBACK_HOST, 500),
             ),
             candidates,
         )
-        assertEquals(6, candidates.size)
+        assertEquals(setOf(2408), candidates.map { it.port }.toSet())
     }
 
-    @Test fun keepsConfiguredPortFirst() {
+    @Test fun ignoresConfiguredPortOtherThan2408() {
         val identity = identity(host = "162.159.192.3", port = 443)
 
         val candidates = warpEndpointCandidates(identity, limit = 4)
 
-        assertEquals(WarpEndpoint("162.159.192.3", 443), candidates.first())
+        assertEquals(2408, identity.effectiveEndpointPort)
+        assertEquals("162.159.192.3:2408", identity.endpoint)
         assertEquals(
-            listOf(443, 2408, 500, 1701),
-            candidates.map { it.port },
+            listOf(
+                WarpEndpoint("162.159.192.3", 2408),
+                WarpEndpoint(WARP_FALLBACK_HOST, 2408),
+            ),
+            candidates,
         )
     }
 
@@ -41,38 +41,43 @@ class WarpEndpointCandidatesTest {
         val candidates = warpEndpointCandidates(identity, limit = 6)
 
         assertEquals(
-            listOf(
-                WarpEndpoint(WARP_FALLBACK_HOST, 2408),
-                WarpEndpoint(WARP_FALLBACK_HOST, 500),
-                WarpEndpoint(WARP_FALLBACK_HOST, 1701),
-                WarpEndpoint(WARP_FALLBACK_HOST, 4500),
-            ),
+            listOf(WarpEndpoint(WARP_FALLBACK_HOST, 2408)),
             candidates,
         )
     }
 
     @Test fun preferredEndpointComesFirstAndIsRetriedLast() {
         val identity = identity(host = "162.159.192.3", port = 2408)
+        val preferred = WarpEndpoint("162.159.192.3", 2408)
+
+        val candidates = warpWireGuardCandidates(identity, preferred, limit = 6)
+
+        assertEquals(preferred, candidates.first())
+        assertEquals(preferred, candidates.last())
+        assertEquals(3, candidates.size)
+        assertEquals(2, candidates.count { it == preferred })
+    }
+
+    @Test fun preferredFallbackHostIsKeptInTheCandidateWindow() {
+        val identity = identity(host = "162.159.192.3", port = 2408)
+        val preferred = WarpEndpoint(WARP_FALLBACK_HOST, 2408)
+
+        val candidates = warpWireGuardCandidates(identity, preferred, limit = 6)
+
+        assertEquals(preferred, candidates.first())
+        assertEquals(preferred, candidates.last())
+        assertEquals(3, candidates.size)
+        assertEquals(2, candidates.count { it == preferred })
+    }
+
+    @Test fun preferredEndpointOnOtherPortIsIgnored() {
+        val identity = identity(host = "162.159.192.3", port = 2408)
         val preferred = WarpEndpoint("162.159.192.3", 4500)
 
         val candidates = warpWireGuardCandidates(identity, preferred, limit = 6)
 
-        assertEquals(preferred, candidates.first())
-        assertEquals(preferred, candidates.last())
-        assertEquals(6, candidates.size)
-        assertEquals(2, candidates.count { it == preferred })
-    }
-
-    @Test fun preferredFallbackPortIsKeptInTheCandidateWindow() {
-        val identity = identity(host = "162.159.192.3", port = 2408)
-        val preferred = WarpEndpoint(WARP_FALLBACK_HOST, 4500)
-
-        val candidates = warpWireGuardCandidates(identity, preferred, limit = 6)
-
-        assertEquals(preferred, candidates.first())
-        assertEquals(preferred, candidates.last())
-        assertEquals(6, candidates.size)
-        assertEquals(2, candidates.count { it == preferred })
+        assertEquals(warpEndpointCandidates(identity, limit = 6), candidates)
+        assertEquals(setOf(2408), candidates.map { it.port }.toSet())
     }
 
     @Test fun unknownPreferredHostIsIgnored() {
@@ -90,11 +95,7 @@ class WarpEndpointCandidatesTest {
         val candidates = warpEndpointCandidates(identity, limit = 3)
 
         assertEquals(
-            listOf(
-                WarpEndpoint(WARP_FALLBACK_HOST, 2408),
-                WarpEndpoint(WARP_FALLBACK_HOST, 500),
-                WarpEndpoint(WARP_FALLBACK_HOST, 1701),
-            ),
+            listOf(WarpEndpoint(WARP_FALLBACK_HOST, 2408)),
             candidates,
         )
     }

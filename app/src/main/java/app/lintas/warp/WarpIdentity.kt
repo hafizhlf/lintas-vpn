@@ -33,10 +33,10 @@ data class WarpIdentity(
         get() = !masqueCertificatePem.isNullOrBlank() && !masquePrivateKeyPem.isNullOrBlank()
 
     val endpoint: String
-        get() = if (endpointPort > 0) "$endpointHost:$endpointPort" else "$endpointHost:2408"
+        get() = "$endpointHost:$WIREGUARD_PORT"
 
     val effectiveEndpointPort: Int
-        get() = if (endpointPort > 0) endpointPort else 2408
+        get() = WIREGUARD_PORT
 
     val effectiveMasquePort: Int
         get() = if (masqueEndpointPort > 0) masqueEndpointPort else 443

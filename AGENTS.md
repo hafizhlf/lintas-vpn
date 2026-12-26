@@ -231,5 +231,4 @@ sha256sum -c --ignore-missing SHA256SUMS
 - Keep `setMetered(false)` on the tunnel.
 - Never add an in-app APK updater or installer, and never request
   `REQUEST_INSTALL_PACKAGES`.
-- MASQUE has no port fallback (QUIC/UDP 443); WireGuard retries ports
-  2408/500/1701/4500.
+- MASQUE has no port fallback (QUIC/UDP 443); WireGuard uses only UDP 2408.

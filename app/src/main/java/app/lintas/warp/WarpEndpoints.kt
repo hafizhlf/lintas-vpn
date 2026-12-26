@@ -6,22 +6,20 @@ data class WarpEndpoint(
 )
 
 const val WARP_FALLBACK_HOST = "engage.cloudflareclient.com"
-
-val WARP_FALLBACK_PORTS = listOf(2408, 500, 1701, 4500)
+const val WIREGUARD_PORT = 2408
 
 /**
- * WireGuard WARP candidates, ordered from the endpoint returned by registration
- * to Cloudflare's fallback host and ports.
+ * WireGuard WARP candidates on port 2408, ordered from the endpoint returned
+ * by registration to Cloudflare's fallback host.
  */
 fun warpEndpointCandidates(identity: WarpIdentity, limit: Int = 6): List<WarpEndpoint> {
     val hosts = listOf(identity.endpointHost, WARP_FALLBACK_HOST)
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .distinct()
-    val ports = (listOf(identity.effectiveEndpointPort) + WARP_FALLBACK_PORTS).distinct()
 
     return hosts
-        .flatMap { host -> ports.map { port -> WarpEndpoint(host, port) } }
+        .map { host -> WarpEndpoint(host, WIREGUARD_PORT) }
         .take(limit)
 }
 
@@ -41,7 +39,7 @@ fun warpWireGuardCandidates(
 
     val knownHost = preferred.host == identity.endpointHost.trim() ||
         preferred.host == WARP_FALLBACK_HOST
-    if (!knownHost) return base.take(limit)
+    if (!knownHost || preferred.port != WIREGUARD_PORT) return base.take(limit)
     if (limit < 3) return (listOf(preferred) + base.filter { it != preferred }).take(limit)
 
     val rest = base.filter { it != preferred }

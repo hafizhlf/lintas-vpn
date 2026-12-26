@@ -46,8 +46,8 @@ light and dark schemes drawn from the same tonal palette.
 
 - **WireGuard** WARP transport with the WARP `client_id` reservation.
 - **MASQUE** over QUIC / HTTP/3 with CONNECT-IP.
-- WireGuard handshake retry across UDP 2408, 500, 1701, and 4500 plus a
-  fallback WARP host; **Coba MASQUE** when WireGuard is blocked.
+- WireGuard over UDP 2408 with a fallback WARP host; **Coba MASQUE** when
+  WireGuard is blocked.
 - Network handover recovery with bounded endpoint DNS, a visible
   **Menyambung ulang** state, and MASQUE handshake retries.
 - One WARP consumer identity is shared by both transports. Choose the transport

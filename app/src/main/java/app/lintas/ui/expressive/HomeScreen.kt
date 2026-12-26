@@ -688,7 +688,7 @@ private fun endpointFor(identity: WarpIdentity?, protocol: VpnProtocol): String?
 
 private fun routeNote(protocol: VpnProtocol): String = when (protocol) {
     VpnProtocol.MASQUE -> "UDP 443 · QUIC · Cloudflare"
-    VpnProtocol.WIREGUARD -> "UDP 2408 · 500 · 1701 · 4500"
+    VpnProtocol.WIREGUARD -> "UDP 2408 · Cloudflare"
 }
 
 private fun retryLead(tunnel: TunnelState, nowMillis: Long): String {
